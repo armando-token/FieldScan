@@ -851,13 +851,12 @@ code {
   top: 40px;
   left: 50%;
   transform: translateX(-50%);
-  background: rgba(255, 59, 48, 0.22);
+  background: rgba(18, 22, 30, 0.90);
   border: 1px solid var(--red);
   border-radius: var(--r);
   padding: 6px 10px;
   z-index: 15;
   max-width: min(260px, calc(100% - 16px));
-  backdrop-filter: blur(6px);
 }
 
 .fault-callout.is-guided {
@@ -1946,13 +1945,12 @@ code {
 .modal-backdrop {
   position: fixed;
   inset: 0;
-  background: rgba(0, 0, 0, 0.56);
+  background: rgba(0, 0, 0, 0.68);
   display: flex;
   align-items: center;
   justify-content: center;
   z-index: 500;
   padding: 14px;
-  backdrop-filter: blur(3px);
 }
 
 .modal-box,
@@ -2631,8 +2629,7 @@ code {
   align-items: center;
   justify-content: center;
   padding: 20px;
-  background: radial-gradient(circle at center, rgba(15, 23, 42, 0.72), rgba(15, 23, 42, 0.92));
-  backdrop-filter: blur(6px);
+  background: radial-gradient(circle at center, rgba(15, 23, 42, 0.86), rgba(15, 23, 42, 0.96));
 }
 .empty-workspace-overlay[hidden] {
   display: none !important;

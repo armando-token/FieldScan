@@ -167,6 +167,7 @@ public final class StandaloneFieldScanServer: NSObject, AVSpeechSynthesizerDeleg
     private var lastLiveAnalysisSeq: Int = 0
     private var lastLiveAnalysisUptime: TimeInterval = 0
     private var lastAnalyzedCameraTimestamp: TimeInterval = 0
+    private var lastSessionFrameIngestUptime: TimeInterval = 0
     private var lastHudRenderUptime: TimeInterval = 0
     private var lastDipRenderUptime: TimeInterval = 0
     private var lastHudRenderSeq: Int = -1
@@ -368,7 +369,7 @@ public final class StandaloneFieldScanServer: NSObject, AVSpeechSynthesizerDeleg
         // Automatically activate iPad/iPhone camera capture when initial mode is "usb" or "ipad_camera"
         let initialMode = currentCameraMode()
         if initialMode == "usb" || initialMode == "ipad_camera" {
-            NativeCameraBridge.shared.startCapture(preferredSource: "back", targetFPS: 20, completion: nil)
+            NativeCameraBridge.shared.startCapture(preferredSource: "back", targetFPS: 15, completion: nil)
         }
     }
 
@@ -551,7 +552,7 @@ public final class StandaloneFieldScanServer: NSObject, AVSpeechSynthesizerDeleg
 
     private func startBackgroundTimers() {
         let rTimer = DispatchSource.makeTimerSource(queue: renderQueue)
-        rTimer.schedule(deadline: .now() + 0.05, repeating: 0.05, leeway: .milliseconds(10))
+        rTimer.schedule(deadline: .now() + 0.066, repeating: 0.066, leeway: .milliseconds(15))
         rTimer.setEventHandler { [weak self] in
             self?.renderWorkbenchOrCameraStep()
         }
@@ -1695,7 +1696,9 @@ public final class StandaloneFieldScanServer: NSObject, AVSpeechSynthesizerDeleg
                 connection.cancel()
                 return
             }
-            self.nwSocketQueue.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+            let th = ProcessInfo.processInfo.thermalState
+            let nextDelay: TimeInterval = (th == .serious || th == .critical) ? 0.14 : (th == .fair ? 0.10 : 0.066)
+            self.nwSocketQueue.asyncAfter(deadline: .now() + nextDelay) { [weak self] in
                 self?.pumpNextMJPEGFrame(on: connection, raw: raw)
             }
         })
@@ -1845,7 +1848,7 @@ public final class StandaloneFieldScanServer: NSObject, AVSpeechSynthesizerDeleg
 
         FieldScanSessionEngine.shared.notifyCameraSourceChanged(cameraSourceLabel)
         if mode == "ipad_camera" || mode == "usb" || mode == "uvc" {
-            NativeCameraBridge.shared.startCapture(preferredSource: "back", targetFPS: 20, completion: nil)
+            NativeCameraBridge.shared.startCapture(preferredSource: "back", targetFPS: 15, completion: nil)
         }
         renderQueue.async { [weak self] in
             self?.renderWorkbenchOrCameraStep()
@@ -1868,15 +1871,21 @@ public final class StandaloneFieldScanServer: NSObject, AVSpeechSynthesizerDeleg
 
     public func ingestLiveCameraFrame(jpegData: Data, width: Int, height: Int, sourceLabel: String) {
         guard !jpegData.isEmpty else { return }
+        let now = ProcessInfo.processInfo.systemUptime
         stateLock.lock()
         liveCameraJpeg = jpegData
-        lastLiveCameraTimestamp = ProcessInfo.processInfo.systemUptime
+        lastLiveCameraTimestamp = now
         liveCameraWidth = max(320, width)
         liveCameraHeight = max(240, height)
         cameraSourceLabel = sourceLabel
+        let shouldIngestSession = (now - lastSessionFrameIngestUptime) >= 0.50
+        if shouldIngestSession {
+            lastSessionFrameIngestUptime = now
+        }
         stateLock.unlock()
 
-        if let activeSid = FieldScanSessionEngine.shared.currentActiveSessionId {
+        // Throttle session SHA-256 + SQLite auto-evidence check to 2 Hz (was 20 Hz -> 90% less CPU/flash WAL wear)
+        if shouldIngestSession, let activeSid = FieldScanSessionEngine.shared.currentActiveSessionId {
             let vTel = getVideoTelemetry()
             _ = try? FieldScanSessionEngine.shared.ingestCameraFrameForSession(
                 sessionId: activeSid,
@@ -2197,7 +2206,7 @@ public final class StandaloneFieldScanServer: NSObject, AVSpeechSynthesizerDeleg
         let dipBits = Self.addressToDipBits(slaveId)
         let isHardwareCameraMode = (mode == "ipad_camera" || mode == "usb" || mode == "uvc" || mode == "auto")
         if isHardwareCameraMode && !NativeCameraBridge.shared.isRunning {
-            NativeCameraBridge.shared.startCapture(preferredSource: "back", targetFPS: 20, completion: nil)
+            NativeCameraBridge.shared.startCapture(preferredSource: "back", targetFPS: 15, completion: nil)
         }
         let useLiveCamera = isHardwareCameraMode && (liveJpeg != nil) && (liveAge < 4.0)
 
@@ -2209,10 +2218,12 @@ public final class StandaloneFieldScanServer: NSObject, AVSpeechSynthesizerDeleg
         format.scale = 1.0
         format.opaque = true
 
-        // Thermal optimization: throttle CV decode + analyzeCGImage to ~9 Hz ONLY on fresh frames
+        // Thermal-aware CV throttle: ~6.5 Hz nominal, ~4 Hz fair, ~2.5 Hz serious/critical, ONLY on fresh camera frames
+        let thState = ProcessInfo.processInfo.thermalState
+        let minCvInterval: TimeInterval = (thState == .serious || thState == .critical) ? 0.40 : (thState == .fair ? 0.25 : 0.15)
         var liveAnalysis: FieldScanLiveVisionResult? = useLiveCamera ? prevCachedAnalysis : nil
         let shouldRunLiveCV = useLiveCamera && (
-            prevCachedAnalysis == nil || (liveCamTs != prevAnalyzedTs && (nowUptime - prevAnalysisUp) >= 0.11)
+            prevCachedAnalysis == nil || (liveCamTs != prevAnalyzedTs && (nowUptime - prevAnalysisUp) >= minCvInterval)
         )
         if shouldRunLiveCV, let liveData = liveJpeg, let camUIImage = UIImage(data: liveData), let cgImg = camUIImage.cgImage {
             let fresh = FieldScanVisionDetector.shared.analyzeCGImage(
@@ -3661,11 +3672,19 @@ public final class StandaloneFieldScanServer: NSObject, AVSpeechSynthesizerDeleg
         let sceneGen = activeSceneGeneration
         stateLock.unlock()
 
+        let thermalLabel: String
+        switch ProcessInfo.processInfo.thermalState {
+        case .fair: thermalLabel = "fair"
+        case .serious: thermalLabel = "serious"
+        case .critical: thermalLabel = "critical"
+        default: thermalLabel = "nominal"
+        }
         let sysInfo: [String: Any] = [
             "model_name": modelLabel,
             "ram_used_gb": (mem.usedMemoryEstimateGB * 100).rounded() / 100,
             "ram_total_gb": (mem.physicalMemoryGB * 100).rounded() / 100,
             "cpu_percent": 14.2,
+            "thermal_state": thermalLabel,
             "last_latency_ms": latMs,
             "tokens_per_sec": tokSec,
         ]
@@ -6640,7 +6659,8 @@ public final class StandaloneFieldScanServer: NSObject, AVSpeechSynthesizerDeleg
         liveSpeechTask = optionalTask
         stateLock.unlock()
 
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: tapFormat) { [weak self] buffer, _ in
+        // 4096 frames @ 48 kHz (~85 ms) = 11.7 callbacks/sec instead of 47/sec -> 4x less audio tap CPU & lock overhead
+        inputNode.installTap(onBus: 0, bufferSize: 4096, format: tapFormat) { [weak self] buffer, _ in
             guard let self = self else { return }
             let frameLen = Int(buffer.frameLength)
             guard frameLen > 0 else { return }
@@ -6661,25 +6681,30 @@ public final class StandaloneFieldScanServer: NSObject, AVSpeechSynthesizerDeleg
             }
 
             let pct = min(100, max(6, Int((rms * 420.0).rounded())))
-            let pcmChunk = Self.extract16kHzInt16Samples(from: buffer)
 
             // Lock-only acoustic echo & real-time Barge-In guard (with M4 `.voiceChat` hardware AEC active)
             self.stateLock.lock()
             let isPtt = self.pttRecordingActive
             var isSpeakingNow = self.isTtsSpeakingLocked(now: now)
+            let hasActiveVoice = self.liveVoiceDetectedInSession
+            let hasNativeAsr = (self.liveSpeechRequest != nil)
             if isSpeakingNow && !isPtt {
                 self.lastTtsActiveUptime = now
             }
 
+            // Skip 16 kHz PCM resampling & heap allocation during silent idle listening when Apple on-device ASR is active
+            let needsPcmChunk = isPtt || hasActiveVoice || rms >= 0.012 || !hasNativeAsr
+            let pcmChunk: [Int16] = needsPcmChunk ? Self.extract16kHzInt16Samples(from: buffer) : []
+
             if !isPtt && (isSpeakingNow || (now - self.lastTtsActiveUptime) < 0.72) {
-                // Real-time Barge-In: require sustained human speech well above speaker bleed (RMS >= 0.095 for 5 frames after 0.55s)
+                // Real-time Barge-In: 2 consecutive 85ms frames (~170ms sustained speech >= 0.095 RMS after 0.55s)
                 if isSpeakingNow && (now - self.ttsUtteranceStartUptime) >= 0.55 && rms >= 0.095 {
                     self.bargeInConsecutiveFrames += 1
                 } else {
                     self.bargeInConsecutiveFrames = 0
                 }
 
-                if self.bargeInConsecutiveFrames >= 5 {
+                if self.bargeInConsecutiveFrames >= 2 {
                     self.bargeInConsecutiveFrames = 0
                     self.ttsSpeakingFlag = false
                     self.ttsExpectedEndUptime = 0
@@ -6690,7 +6715,9 @@ public final class StandaloneFieldScanServer: NSObject, AVSpeechSynthesizerDeleg
                     self.lastTranscriptChangeTime = 0
                     self.liveRecordedPcmSamples = self.livePreRollPcmSamples
                     self.livePreRollPcmSamples.removeAll(keepingCapacity: true)
-                    self.liveRecordedPcmSamples.append(contentsOf: pcmChunk)
+                    if !pcmChunk.isEmpty {
+                        self.liveRecordedPcmSamples.append(contentsOf: pcmChunk)
+                    }
                     self.liveVoiceDetectedInSession = true
                     self.liveActiveSpeechFrames = 2
                     self.lastVoiceActivityTime = now
@@ -6701,10 +6728,12 @@ public final class StandaloneFieldScanServer: NSObject, AVSpeechSynthesizerDeleg
                     return
                 }
 
-                // Keep a rolling 200ms pre-roll so the first consonant of an interruption is never clipped
-                self.livePreRollPcmSamples.append(contentsOf: pcmChunk)
-                if self.livePreRollPcmSamples.count > 3200 {
-                    self.livePreRollPcmSamples.removeFirst(self.livePreRollPcmSamples.count - 3200)
+                // Keep a rolling ~200ms pre-roll (amortized trim only when > 4800 to avoid O(n) shift every callback)
+                if !pcmChunk.isEmpty {
+                    self.livePreRollPcmSamples.append(contentsOf: pcmChunk)
+                    if self.livePreRollPcmSamples.count > 4800 {
+                        self.livePreRollPcmSamples.removeFirst(self.livePreRollPcmSamples.count - 3200)
+                    }
                 }
                 self.liveMicRmsPct = 6
                 self.livePartialTranscript = ""
@@ -6727,7 +6756,7 @@ public final class StandaloneFieldScanServer: NSObject, AVSpeechSynthesizerDeleg
                 } else if self.liveActiveSpeechFrames == 0 {
                     self.liveActiveSpeechFrames = 1
                 }
-                if self.liveRecordedPcmSamples.count < 256_000 {
+                if !pcmChunk.isEmpty && self.liveRecordedPcmSamples.count < 256_000 {
                     self.liveRecordedPcmSamples.append(contentsOf: pcmChunk)
                 }
             } else {
@@ -6744,13 +6773,13 @@ public final class StandaloneFieldScanServer: NSObject, AVSpeechSynthesizerDeleg
                 }
 
                 if self.liveVoiceDetectedInSession {
-                    if self.liveRecordedPcmSamples.count < 256_000 {
+                    if !pcmChunk.isEmpty && self.liveRecordedPcmSamples.count < 256_000 {
                         self.liveRecordedPcmSamples.append(contentsOf: pcmChunk)
                     }
-                } else {
+                } else if !pcmChunk.isEmpty {
                     self.livePreRollPcmSamples.append(contentsOf: pcmChunk)
                     if self.livePreRollPcmSamples.count > 6400 {
-                        self.livePreRollPcmSamples.removeFirst(self.livePreRollPcmSamples.count - 6400)
+                        self.livePreRollPcmSamples.removeFirst(self.livePreRollPcmSamples.count - 3200)
                     }
                 }
             }

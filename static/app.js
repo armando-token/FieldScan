@@ -1449,12 +1449,15 @@ function initCadStudio() {
     canvas: dom.cadCanvas,
     antialias: true,
     alpha: true,
-    preserveDrawingBuffer: true,
+    preserveDrawingBuffer: false,
+    powerPreference: 'default',
   });
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.35));
   renderer.setSize(width, height, false);
   renderer.shadowMap.enabled = true;
-  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  renderer.shadowMap.type = THREE.PCFShadowMap;
+  renderer.shadowMap.autoUpdate = false;
+  renderer.shadowMap.needsUpdate = true;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
   renderer.toneMappingExposure = 1.12;
   cad.renderer = renderer;
@@ -1520,7 +1523,7 @@ function initCadStudio() {
   const keyLight = new THREE.DirectionalLight(0xfffbeb, 1.85);
   keyLight.position.set(65, 115, 95);
   keyLight.castShadow = true;
-  keyLight.shadow.mapSize.set(1024, 1024);
+  keyLight.shadow.mapSize.set(512, 512);
   keyLight.shadow.camera.near = 20;
   keyLight.shadow.camera.far = 340;
   keyLight.shadow.camera.left = -120;
@@ -1621,16 +1624,53 @@ function initCadStudio() {
   let frames = 0;
   let lastFpsStamp = performance.now();
   let prevFrameTime = performance.now();
+  let last3dRenderTime = 0;
+  let lastHudRenderTime = 0;
+  let orbitDirtyUntil = performance.now() + 1800;
+  let prevExplodeShadow = -1;
+  let prevAngleShadow = -999;
+
+  controls.addEventListener('change', () => {
+    orbitDirtyUntil = performance.now() + 1200;
+  });
 
   function animate(now) {
     requestAnimationFrame(animate);
-    const dt = Math.min(0.05, (now - prevFrameTime) / 1000);
+
+    // Pause WebGL + 2D HUD completely when tab is hidden or fullscreen manual lightbox covers the stage (0% GPU)
+    const manualOverlayOpen = Boolean(dom.manualModal && !dom.manualModal.hidden);
+    if (document.hidden || manualOverlayOpen) {
+      prevFrameTime = now;
+      return;
+    }
+
+    // 2D Spatial Vision HUD throttled cleanly to ~12.5 FPS (80 ms) matching 160 ms optical telemetry
+    if (now - lastHudRenderTime >= 80) {
+      const hudDt = Math.min(0.15, (now - lastHudRenderTime) / 1000);
+      lastHudRenderTime = now;
+      renderSpatialVisionHud(now, hudDt);
+    }
+
+    // Cap 3D Digital Twin to 30 FPS active (33 ms), and 8 FPS (125 ms) when completely idle for cool iPad/iPhone thermals
+    const isMoving =
+      cad.camAnim.active ||
+      now < orbitDirtyUntil ||
+      Math.abs((state.exploded ? 1.0 : 0.0) - state.explodeProgress) > 0.004 ||
+      Math.abs((state.syncCameraAngle ? state.cameraAngleDeg : 0.0) - state.smoothedAngleDeg) > 0.15 ||
+      Boolean(state.highlightedZone) ||
+      Boolean(state.guidedZone);
+    const min3dInterval = isMoving ? 32.5 : 125.0;
+    if (now - last3dRenderTime < min3dInterval) {
+      return;
+    }
+    const dt = Math.min(0.08, (now - prevFrameTime) / 1000);
     prevFrameTime = now;
+    last3dRenderTime = now;
 
     // 1. FPS Telemetry
     frames += 1;
-    if (now - lastFpsStamp >= 650) {
-      const fps = Math.min(60, Math.round((frames * 1000) / (now - lastFpsStamp)));
+    if (now - lastFpsStamp >= 850) {
+      const fps = Math.min(30, Math.round((frames * 1000) / (now - lastFpsStamp)));
       dom.fpsCounterText.textContent = `${fps} FPS`;
       frames = 0;
       lastFpsStamp = now;
@@ -1650,6 +1690,13 @@ function initCadStudio() {
     const targetAngle = state.syncCameraAngle ? state.cameraAngleDeg : 0.0;
     state.smoothedAngleDeg += (targetAngle - state.smoothedAngleDeg) * Math.min(1, dt * 5.0);
     cad.sensorRig.rotation.z = THREE.MathUtils.degToRad(-state.smoothedAngleDeg * 0.65);
+
+    // Refresh static shadow map ONLY when sensor geometry actually moved
+    if (Math.abs(ep - prevExplodeShadow) > 0.005 || Math.abs(state.smoothedAngleDeg - prevAngleShadow) > 0.25) {
+      renderer.shadowMap.needsUpdate = true;
+      prevExplodeShadow = ep;
+      prevAngleShadow = state.smoothedAngleDeg;
+    }
 
     // 4. Smooth Camera Auto-Zoom Interpolation (DIP-8 Focus / Reset)
     if (cad.camAnim.active) {
@@ -1681,9 +1728,6 @@ function initCadStudio() {
 
     // 6. Crimson Fault Stain Volume & Emerald Twin Verification Glow
     updateFaultAndTwinVisuals(now);
-
-    // 7. 60 FPS High-DPI Spatial Computer Vision HUD on Live Camera Viewport
-    renderSpatialVisionHud(now, dt);
 
     controls.update();
     renderer.render(scene, camera);
@@ -2073,12 +2117,10 @@ function renderSpatialVisionHud(nowMs, dt) {
       ctx.restore();
     }
 
-    // Tactical rotated corner lock-on brackets
+    // Tactical rotated corner lock-on brackets (zero shadowBlur for low thermal Canvas overhead)
     ctx.save();
     ctx.strokeStyle = sensorColor;
-    ctx.lineWidth = 2.2;
-    ctx.shadowColor = sensorColor;
-    ctx.shadowBlur = 7;
+    ctx.lineWidth = 2.4;
     for (let i = 0; i < 4; i += 1) {
       const p0 = sm.quad[i];
       const pPrev = sm.quad[(i + 3) % 4];
@@ -2135,10 +2177,8 @@ function renderSpatialVisionHud(nowMs, dt) {
         const beadX = sm.gland[0] + axDx * sweepT;
         const beadY = sm.gland[1] + axDy * sweepT;
         ctx.fillStyle = '#e0f2fe';
-        ctx.shadowColor = sensorColor;
-        ctx.shadowBlur = 8;
         ctx.beginPath();
-        ctx.arc(beadX, beadY, 2.8, 0, Math.PI * 2);
+        ctx.arc(beadX, beadY, 3.0, 0, Math.PI * 2);
         ctx.fill();
         ctx.restore();
       }
@@ -2205,16 +2245,12 @@ function renderSpatialVisionHud(nowMs, dt) {
         ctx.fillStyle = 'rgba(245, 158, 11, 0.14)';
         ctx.fill();
         ctx.strokeStyle = '#38bdf8';
-        ctx.lineWidth = 2.0;
-        ctx.shadowColor = '#38bdf8';
-        ctx.shadowBlur = 8;
+        ctx.lineWidth = 2.2;
         ctx.stroke();
       }
 
       ctx.strokeStyle = faultAccent;
-      ctx.lineWidth = 1.8;
-      ctx.shadowColor = faultAccent;
-      ctx.shadowBlur = 9;
+      ctx.lineWidth = 2.0;
       ctx.beginPath();
       ctx.arc(ax, ay, rOuter, 0, Math.PI * 2);
       ctx.stroke();
@@ -2263,9 +2299,7 @@ function renderSpatialVisionHud(nowMs, dt) {
 
       ctx.save();
       ctx.strokeStyle = toolAccent;
-      ctx.lineWidth = 2.0;
-      ctx.shadowColor = toolAccent;
-      ctx.shadowBlur = 8;
+      ctx.lineWidth = 2.2;
       ctx.beginPath();
       ctx.moveTo(bx, by);
       ctx.lineTo(tx, ty);
@@ -7098,6 +7132,7 @@ function captureMultiAngle3DViews() {
     cad.camera.position.set(px, py, pz);
     cad.controls.target.set(tx, ty, tz);
     cad.controls.update();
+    cad.renderer.shadowMap.needsUpdate = true;
     cad.renderer.render(cad.scene, cad.camera);
     return dom.cadCanvas.toDataURL('image/png');
   };

@@ -56,6 +56,7 @@ public final class FieldScanKokoroEngine {
     // Dedicated playback AVAudioEngine (independent from mic capture engine to prevent tap deadlock)
     private var playbackEngine: AVAudioEngine?
     private var playerNode: AVAudioPlayerNode?
+    private var idlePauseWorkItem: DispatchWorkItem?
     private let pcmFormat24k = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 24_000.0, channels: 1, interleaved: false)!
     private var speechGeneration: UInt64 = 0
     private var activeScheduledBuffers: Int = 0
@@ -570,6 +571,8 @@ public final class FieldScanKokoroEngine {
     // MARK: - Live Pipelined Playback (`AVAudioEngine` + `AVAudioPlayerNode`)
 
     private func ensurePlaybackEngineRunningOnPlayerQueue() -> AVAudioPlayerNode? {
+        idlePauseWorkItem?.cancel()
+        idlePauseWorkItem = nil
         if let engine = playbackEngine, let node = playerNode {
             if !engine.isRunning {
                 do {
@@ -599,6 +602,28 @@ public final class FieldScanKokoroEngine {
             return node
         } catch {
             return nil
+        }
+    }
+
+    /// Auto-pauses the dedicated Kokoro `AVAudioEngine` 1.5s after speech finishes so CoreAudio burns 0% CPU/DSP while idle.
+    private func scheduleIdlePlaybackPause() {
+        audioPlayerQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.idlePauseWorkItem?.cancel()
+            let item = DispatchWorkItem { [weak self] in
+                guard let self = self else { return }
+                self.stateLock.lock()
+                let busy = self.speakingFlag || self.activeScheduledBuffers > 0
+                self.stateLock.unlock()
+                if !busy {
+                    self.playerNode?.stop()
+                    if self.playbackEngine?.isRunning == true {
+                        self.playbackEngine?.pause()
+                    }
+                }
+            }
+            self.idlePauseWorkItem = item
+            self.audioPlayerQueue.asyncAfter(deadline: .now() + 1.5, execute: item)
         }
     }
 
@@ -730,6 +755,7 @@ public final class FieldScanKokoroEngine {
 
     private func finishBufferAndMaybeNotify(gen: UInt64) {
         var finCallback: (() -> Void)?
+        var shouldPauseIdle = false
         stateLock.lock()
         if speechGeneration == gen {
             activeScheduledBuffers = max(0, activeScheduledBuffers - 1)
@@ -737,25 +763,34 @@ public final class FieldScanKokoroEngine {
                 speakingFlag = false
                 finCallback = currentCompletionHandler
                 currentCompletionHandler = nil
+                shouldPauseIdle = true
             }
         }
         stateLock.unlock()
+        if shouldPauseIdle {
+            scheduleIdlePlaybackPause()
+        }
         finCallback?()
     }
 
     private func finishIfNoPendingBuffers(gen: UInt64) {
         var finCallback: (() -> Void)?
+        var shouldPauseIdle = false
         stateLock.lock()
         if speechGeneration == gen && activeScheduledBuffers == 0 {
             speakingFlag = false
             finCallback = currentCompletionHandler
             currentCompletionHandler = nil
+            shouldPauseIdle = true
         }
         stateLock.unlock()
+        if shouldPauseIdle {
+            scheduleIdlePlaybackPause()
+        }
         finCallback?()
     }
 
-    /// Immediately stops active Kokoro playback (sub-10 ms barge-in latency).
+    /// Immediately stops active Kokoro playback (sub-10 ms barge-in latency) and pauses idle CoreAudio graph.
     public func stopSpeaking() {
         stateLock.lock()
         speechGeneration &+= 1
@@ -765,7 +800,9 @@ public final class FieldScanKokoroEngine {
         stateLock.unlock()
 
         audioPlayerQueue.async { [weak self] in
-            self?.playerNode?.stop()
+            guard let self = self else { return }
+            self.playerNode?.stop()
+            self.scheduleIdlePlaybackPause()
         }
     }
 

@@ -119,10 +119,15 @@ class ApiConfig(BaseConfig):
     assistant_provider: str = "bedrock_mantle"
     assistant_api_url: str = "https://bedrock-mantle.us-east-1.api.aws/v1/chat/completions"
     assistant_model: str = "moonshotai.kimi-k2.5"
+    assistant_frontier_model: str | None = None
     assistant_api_key: str | None = None
     assistant_timeout_sec: float = 30.0
     assistant_max_body_bytes: int = 2_000_000
     assistant_max_tokens: int = 512
+    assistant_prompt_caching: bool = True
+    assistant_session_token_budget: int = 120_000
+    assistant_max_image_dim: int = 512
+    assistant_roi_image_dim: int = 768
 
 
 @dataclass(frozen=True)
@@ -206,6 +211,7 @@ def load_api_config(environ: dict[str, str] | None = None) -> ApiConfig:
         raise ConfigError("FS_ASSISTANT_API_URL must use https://")
 
     assistant_model = env_map.get("FS_ASSISTANT_MODEL", "moonshotai.kimi-k2.5").strip() or "moonshotai.kimi-k2.5"
+    assistant_frontier_model = env_map.get("FS_ASSISTANT_FRONTIER_MODEL", "").strip() or None
     raw_assistant_key = (
         env_map.get("FS_ASSISTANT_API_KEY", "").strip()
         or env_map.get("AWS_BEARER_TOKEN_BEDROCK", "").strip()
@@ -240,6 +246,7 @@ def load_api_config(environ: dict[str, str] | None = None) -> ApiConfig:
         assistant_provider=assistant_provider,
         assistant_api_url=assistant_api_url,
         assistant_model=assistant_model,
+        assistant_frontier_model=assistant_frontier_model,
         assistant_api_key=assistant_api_key,
         assistant_timeout_sec=_parse_float("FS_ASSISTANT_TIMEOUT_SEC", env_map.get("FS_ASSISTANT_TIMEOUT_SEC"), 30.0, min_value=2.0),
         assistant_max_body_bytes=_parse_int(
@@ -247,6 +254,16 @@ def load_api_config(environ: dict[str, str] | None = None) -> ApiConfig:
         ),
         assistant_max_tokens=_parse_int(
             "FS_ASSISTANT_MAX_TOKENS", env_map.get("FS_ASSISTANT_MAX_TOKENS"), 512, min_value=32
+        ),
+        assistant_prompt_caching=_parse_bool(env_map.get("FS_ASSISTANT_PROMPT_CACHING"), True),
+        assistant_session_token_budget=_parse_int(
+            "FS_ASSISTANT_SESSION_TOKEN_BUDGET", env_map.get("FS_ASSISTANT_SESSION_TOKEN_BUDGET"), 120_000, min_value=1000
+        ),
+        assistant_max_image_dim=_parse_int(
+            "FS_ASSISTANT_MAX_IMAGE_DIM", env_map.get("FS_ASSISTANT_MAX_IMAGE_DIM"), 512, min_value=256
+        ),
+        assistant_roi_image_dim=_parse_int(
+            "FS_ASSISTANT_ROI_IMAGE_DIM", env_map.get("FS_ASSISTANT_ROI_IMAGE_DIM"), 768, min_value=384
         ),
     )
 

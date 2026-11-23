@@ -1353,6 +1353,127 @@ public final class StandaloneFieldScanServer: NSObject, AVSpeechSynthesizerDeleg
             return
         }
 
+        // 16a-bis. Hybrid Cloud AI Assistant Configuration & Telemetry (`/api/assistant/status`, `/api/assistant/config`)
+        if req.method == "GET" && path == "/api/assistant/status" {
+            let localTel = FieldScanCatalogClient.shared.getAssistantTelemetry()
+            let checkRemote = boolFromAny(req.queryItems["probe_remote"], defaultValue: false)
+            var payload: [String: Any] = [
+                "ok": true,
+                "telemetry": localTel,
+                "voice_strategy": "option_a_local_zero_token",
+                "local_llama": LlamaServerBridge.shared.currentTelemetrySnapshot(),
+            ]
+            if checkRemote && ((localTel["sync_enabled"] as? Bool) == true) {
+                payload["remote"] = FieldScanCatalogClient.shared.checkAssistantStatus()
+            }
+            sendJSONResponse(on: connection, statusCode: 200, payload: payload)
+            return
+        }
+
+        if req.method == "POST" && path == "/api/assistant/config" {
+            let bodyJSON = parseJSONBody(req.body)
+            let cfg = FieldScanRuntimeConfig.shared
+            if bodyJSON["enabled"] != nil {
+                cfg.cloudAssistantEnabled = boolFromAny(bodyJSON["enabled"], defaultValue: cfg.cloudAssistantEnabled)
+            }
+            if let transport = bodyJSON["transport"] as? String, !transport.isEmpty {
+                cfg.cloudAssistantTransport = transport
+            }
+            if let provider = bodyJSON["bedrock_provider"] as? String, !provider.isEmpty {
+                cfg.directBedrockProvider = provider
+            }
+            if let region = bodyJSON["bedrock_region"] as? String, !region.isEmpty {
+                cfg.directBedrockRegion = region
+            }
+            if let fastMod = bodyJSON["fast_model"] as? String, !fastMod.isEmpty {
+                cfg.directBedrockFastModel = fastMod
+            }
+            if bodyJSON["frontier_model"] != nil {
+                cfg.directBedrockFrontierModel = (bodyJSON["frontier_model"] as? String) ?? ""
+            }
+            if let rawBedrockTok = bodyJSON["bedrock_token"] as? String {
+                let cleaned = rawBedrockTok.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleaned.isEmpty {
+                    FieldScanCatalogClient.shared.configureDirectBedrockToken(cleaned, persistInKeychain: true)
+                    // Automatically default to direct_bedrock when user saves a Bedrock token directly on iPad
+                    if (bodyJSON["transport"] as? String)?.isEmpty != false {
+                        cfg.cloudAssistantTransport = "direct_bedrock"
+                    }
+                }
+            }
+            if boolFromAny(bodyJSON["clear_bedrock_token"], defaultValue: false) {
+                FieldScanCatalogClient.shared.configureDirectBedrockToken(nil, persistInKeychain: true)
+            }
+            if let tier = bodyJSON["tier"] as? String, !tier.isEmpty {
+                cfg.cloudAssistantTier = tier
+            }
+            if bodyJSON["streaming"] != nil {
+                cfg.cloudAssistantStreamingEnabled = boolFromAny(bodyJSON["streaming"], defaultValue: true)
+            }
+            // Only auto-enable Cloud Catalog Sync when using cloud_proxy transport (direct_bedrock needs ZERO Cloud server config)
+            if cfg.cloudAssistantEnabled && cfg.cloudAssistantTransport == "cloud_proxy" && boolFromAny(bodyJSON["auto_enable_sync"], defaultValue: true) {
+                _ = try? FieldScanCatalogClient.shared.setSyncEnabled(true)
+                cfg.cloudCatalogSyncEnabled = true
+            }
+            if !cfg.shouldLaunchLocalLlamaInProcess {
+                LlamaServerBridge.shared.terminateEmbeddedLlamaIfRunning(reason: "Hybrid Cloud AI active (Metal GPU offloaded for 60 FPS Three.js)")
+            }
+            sendJSONResponse(on: connection, statusCode: 200, payload: [
+                "ok": true,
+                "telemetry": FieldScanCatalogClient.shared.getAssistantTelemetry(),
+                "voice_strategy": "option_a_local_zero_token",
+                "local_llama_offloaded": !cfg.shouldLaunchLocalLlamaInProcess,
+            ])
+            return
+        }
+
+        if req.method == "POST" && path == "/api/assistant/test" {
+            let cfg = FieldScanRuntimeConfig.shared
+            let wasEnabled = cfg.cloudAssistantEnabled
+            if !wasEnabled && cfg.cloudAssistantTransport == "direct_bedrock" && FieldScanCatalogClient.shared.hasDirectBedrockToken() {
+                cfg.cloudAssistantEnabled = true
+            }
+            do {
+                let res = try FieldScanCatalogClient.shared.streamCloudAssistant(
+                    systemPrompt: "You are FieldScan AI. Reply in one short English sentence confirming Amazon Bedrock connectivity.",
+                    cachedContext: nil,
+                    history: [],
+                    userText: "Connection check: confirm model ready for TZ THT-02 field support.",
+                    tier: "fast",
+                    maxTokens: 64,
+                    temperature: 0.1,
+                    onClause: nil
+                )
+                if let replyStr = res["reply_text"] as? String, !replyStr.isEmpty {
+                    _ = synthesizeSpeechB64("Amazon Bedrock Claude Haiku 5.5 connected and ready.", speakOnDevice: true, language: "en")
+                }
+                sendJSONResponse(on: connection, statusCode: 200, payload: [
+                    "ok": true,
+                    "reply_text": res["reply_text"] ?? "",
+                    "model": res["model"] ?? "",
+                    "provider": res["provider"] ?? "",
+                    "latency_ms": res["latency_ms"] ?? 0,
+                    "usage": res["usage"] ?? NSNull(),
+                    "cached_tokens": res["cached_tokens"] ?? 0,
+                    "telemetry": FieldScanCatalogClient.shared.getAssistantTelemetry(),
+                ])
+            } catch let cerr as FieldScanCatalogError {
+                sendJSONResponse(on: connection, statusCode: cerr.statusCode, payload: [
+                    "ok": false,
+                    "error_code": cerr.code,
+                    "message": cerr.message,
+                    "telemetry": FieldScanCatalogClient.shared.getAssistantTelemetry(),
+                ])
+            } catch {
+                sendJSONResponse(on: connection, statusCode: 500, payload: [
+                    "ok": false,
+                    "error_code": "BEDROCK_TEST_FAILED",
+                    "message": error.localizedDescription,
+                ])
+            }
+            return
+        }
+
         // 16b. Signed Cloud & Installed Catalog Routes (`/api/catalog/...`, `/api/export/dxf|stl`)
         if path.hasPrefix("/api/catalog/") || path == "/api/export/dxf" || path == "/api/export/stl" {
             handleCatalogOrCADExportRoute(req, on: connection)
@@ -3486,6 +3607,7 @@ public final class StandaloneFieldScanServer: NSObject, AVSpeechSynthesizerDeleg
             "offline_verified": strictlyOffline,
             "blocked_external_attempts": 0,
             "catalog_sync": syncTel,
+            "assistant": FieldScanCatalogClient.shared.getAssistantTelemetry(),
             "fps": visionTel["fps"] ?? 25.0,
             "vision": visionTel,
             "modbus": modbusTel,
@@ -4847,6 +4969,36 @@ public final class StandaloneFieldScanServer: NSObject, AVSpeechSynthesizerDeleg
         return buildFallbackConfirmationWav(durationSeconds: 0.08).base64EncodedString()
     }
 
+    /// Streams a single spoken clause onto `AVSpeechSynthesizer` during Cloud SSE delivery (Option A local voice, $0 tokens).
+    /// Never invokes `AVSpeechSynthesizer` inside `audioEngineQueue` (`133175c` CoreAudio anti-deadlock invariant).
+    public func enqueueSpokenClauseOnDevice(_ rawClause: String, isFirstClause: Bool, language: String = "en") {
+        let cleaned = cleanTextForTTS(rawClause, maxChars: 220)
+        guard !cleaned.isEmpty else { return }
+        let estDur = max(0.55, Double(cleaned.count) * 0.052)
+        FieldScanSessionEngine.shared.registerTTSPlayback(cleaned, estimatedDurationS: estDur)
+
+        let nowUp = ProcessInfo.processInfo.systemUptime
+        stateLock.lock()
+        ttsSpeakingFlag = true
+        ttsExpectedEndUptime = max(ttsExpectedEndUptime, nowUp) + estDur + (isFirstClause ? 1.3 : 0.4)
+        lastTtsActiveUptime = nowUp
+        stateLock.unlock()
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.configureAudioSessionForOfflineVoice(force: false)
+            if isFirstClause && self.speechSynthesizer.isSpeaking {
+                self.speechSynthesizer.stopSpeaking(at: .immediate)
+            }
+            let utterance = AVSpeechUtterance(string: cleaned)
+            utterance.voice = self.selectBestSpeechVoice(for: cleaned, language: language)
+            utterance.rate = 0.51
+            utterance.pitchMultiplier = 1.0
+            utterance.volume = 1.0
+            self.speechSynthesizer.speak(utterance)
+        }
+    }
+
     private func cleanTextForTTS(_ text: String, maxChars: Int = 280) -> String {
         let stripped = text.replacingOccurrences(of: "[`*_#>\\[\\]]+", with: " ", options: .regularExpression)
             .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
@@ -5425,6 +5577,7 @@ public final class StandaloneFieldScanServer: NSObject, AVSpeechSynthesizerDeleg
         let rawJpegForAI: Data? = includeCam ? getRawJpeg() : nil
 
         let bridge = LlamaServerBridge.shared
+        var streamedClauseIdx = 0
         let engineResult = FieldScanConversationEngine.shared.executeQuery(
             query: query,
             zoneHint: zoneHint,
@@ -5438,6 +5591,13 @@ public final class StandaloneFieldScanServer: NSObject, AVSpeechSynthesizerDeleg
             catalogDescriptor: catDescriptor,
             sceneGeneration: sceneGen,
             turnId: turnId,
+            sessionKey: resolvedSessionId,
+            onSpokenClause: { [weak self] clause in
+                guard let self = self else { return }
+                let isFirst = (streamedClauseIdx == 0)
+                streamedClauseIdx += 1
+                self.enqueueSpokenClauseOnDevice(clause, isFirstClause: isFirst, language: "en")
+            },
             describeDipFn: { addr in Self.describeDipPins(address: addr) }
         )
 
@@ -5457,6 +5617,9 @@ public final class StandaloneFieldScanServer: NSObject, AVSpeechSynthesizerDeleg
         let primaryPageOpt = engineResult["manual_page"] as? Int
         let manualSectionOpt = engineResult["manual_section"] as? [String: Any]
         let citations = (engineResult["citations"] as? [[String: Any]]) ?? []
+        let structuredToolActions = (engineResult["structured_tool_actions"] as? [[String: Any]]) ?? []
+        let streamedTtsAlready = (engineResult["streamed_tts_already"] as? Bool) ?? false
+        let hybridTelemetry = engineResult["hybrid_telemetry"]
 
         // Store visual/simulated DIP rocker state separately from `targetSlaveId` (`M4-BUS-01`)
         if let ta = twinActionOpt, let reqSlave = ta["target_slave_id"] as? Int, (1...247).contains(reqSlave) {
@@ -5465,10 +5628,10 @@ public final class StandaloneFieldScanServer: NSObject, AVSpeechSynthesizerDeleg
             stateLock.unlock()
         }
 
-        // Parse any validated [[ACTION:action_id|{json}]] directives emitted by the local M4 LLM so ANY natural phrasing can control UI/PDF/3D!
+        // Merge validated native Cloud tool calls + any [[ACTION:action_id|{json}]] directives deterministically
         let parsedLLM = FieldScanCopilotRegistry.shared.parseLLMActionDirectives(from: diagnosisText)
         diagnosisText = parsedLLM.cleanText
-        let llmValidatedActions = parsedLLM.actions
+        let llmValidatedActions = structuredToolActions.isEmpty ? parsedLLM.actions : structuredToolActions
 
         // Apply deterministic grounding filter (`IA-04`, `M4-DOC-01`) with dynamic page ceiling
         let maxDocPages = ((catDescriptor?["documents"] as? [[String: Any]])?.compactMap { $0["page_count"] as? Int }.max()) ?? 9
@@ -5511,8 +5674,13 @@ public final class StandaloneFieldScanServer: NSObject, AVSpeechSynthesizerDeleg
         let andonNow = mbHealthy ? "GREEN" : (explodePcb ? "YELLOW" : "RED")
         stateLock.unlock()
 
-        // Always speak conversational / vision / LLM replies immediately on-device!
-        let audioB64 = synthesizeSpeechB64(diagnosisText, speakOnDevice: true, language: detLang)
+        // Always speak conversational / vision / LLM replies immediately on-device (skip duplicate speak if clauses already streamed live!)
+        let audioB64: String
+        if streamedTtsAlready {
+            audioB64 = buildFallbackConfirmationWav(durationSeconds: 0.08).base64EncodedString()
+        } else {
+            audioB64 = synthesizeSpeechB64(diagnosisText, speakOnDevice: true, language: detLang)
+        }
         let shouldHighlightZone = (intentStr == "sensor_diagnostics") && (!mbHealthy || pcbOpen) && (targetZoneOpt != nil && !(targetZoneOpt!.isEmpty))
         let focusDipOut = explodePcb || ((twinActionOpt?["open_dip_pip"] as? Bool) == true)
 
@@ -5557,7 +5725,11 @@ public final class StandaloneFieldScanServer: NSObject, AVSpeechSynthesizerDeleg
             "tokens_per_sec": 44.2,
             "model": modelUsed,
             "audio_wav_b64": audioB64,
+            "streamed_tts_already": streamedTtsAlready,
         ]
+        if let ht = hybridTelemetry {
+            llmResp["hybrid_telemetry"] = ht
+        }
         if !llmValidatedActions.isEmpty {
             let llmPlan: [String: Any] = [
                 "schema": "copilot_action_plan_v1",
@@ -6237,6 +6409,9 @@ public final class StandaloneFieldScanServer: NSObject, AVSpeechSynthesizerDeleg
            SFSpeechRecognizer.authorizationStatus() == .authorized {
             let req = SFSpeechAudioBufferRecognitionRequest()
             req.shouldReportPartialResults = true
+            req.contextualStrings = FieldScanVisionDetector.industrialOcrCustomWords + [
+                "Modbus", "Slave", "X-Ray", "datasheet", "strainer", "flange", "cable gland", "explode", "PUSR",
+            ]
             if recognizer.supportsOnDeviceRecognition {
                 req.requiresOnDeviceRecognition = true
             }
@@ -6495,6 +6670,9 @@ public final class StandaloneFieldScanServer: NSObject, AVSpeechSynthesizerDeleg
             }
             let req = SFSpeechAudioBufferRecognitionRequest()
             req.shouldReportPartialResults = true
+            req.contextualStrings = FieldScanVisionDetector.industrialOcrCustomWords + [
+                "Modbus", "Slave", "X-Ray", "datasheet", "strainer", "flange", "cable gland", "explode", "PUSR",
+            ]
             if recognizer.supportsOnDeviceRecognition {
                 req.requiresOnDeviceRecognition = true
             }
@@ -6922,12 +7100,21 @@ public final class StandaloneFieldScanServer: NSObject, AVSpeechSynthesizerDeleg
         let words = currentTranscript.split(whereSeparator: { $0.isWhitespace })
 
         let hasEnoughWords = words.count >= 2 || (words.count == 1 && currentTranscript.count >= 3)
-        let transcriptReady = !currentTranscript.isEmpty && hasEnoughWords && lastChange > 0 && (now - lastChange) >= 0.60
+        let lastWordLower = (words.last.map { String($0).lowercased().trimmingCharacters(in: .punctuationCharacters) }) ?? ""
+        let trailingIncompleteWords: Set<String> = [
+            "could", "can", "would", "should", "will", "do", "did", "does", "show", "open", "tell",
+            "what", "which", "where", "when", "why", "how", "the", "a", "an", "to", "in", "on", "of",
+            "for", "with", "and", "or", "is", "are", "my", "this", "that", "you", "me", "see", "look",
+        ]
+        let needsLongerPause = (words.count < 4) || trailingIncompleteWords.contains(lastWordLower)
+        let transcriptPauseSec: TimeInterval = needsLongerPause ? 1.15 : 0.78
+        let acousticPauseSec: TimeInterval = needsLongerPause ? 1.25 : 0.92
+        let transcriptReady = !currentTranscript.isEmpty && hasEnoughWords && lastChange > 0 && (now - lastChange) >= transcriptPauseSec
         let acousticVadReady = liveVoiceDetectedInSession
             && liveActiveSpeechFrames >= 5
             && liveRecordedPcmSamples.count >= 4000
             && lastVoiceActivityTime > 0
-            && (now - lastVoiceActivityTime) >= 0.68
+            && (now - lastVoiceActivityTime) >= acousticPauseSec
 
         guard transcriptReady || acousticVadReady else {
             stateLock.unlock()

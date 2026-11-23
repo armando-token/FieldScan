@@ -421,7 +421,10 @@ public final class FieldScanWebViewController: UIViewController, WKUIDelegate, W
                 self?.setBootProgressTarget(48, status: "Preparing local AI & voice engines...")
             }
 
-            LlamaServerBridge.shared.startEmbeddedServersIfAvailable(enableExperimentalInProcessLlama: true)
+            // Free 100% of the M4 9-core Metal GPU & ~3.8 GB RAM when Hybrid Cloud AI is enabled (`shouldLaunchLocalLlamaInProcess == false`)
+            LlamaServerBridge.shared.startEmbeddedServersIfAvailable(
+                enableExperimentalInProcessLlama: FieldScanRuntimeConfig.shared.shouldLaunchLocalLlamaInProcess
+            )
             DispatchQueue.main.async {
                 self?.setBootProgressTarget(58, status: "Loading FieldScan HMI & optical canvas...")
                 self?.bootFieldScanEndpoint()
@@ -509,6 +512,21 @@ public final class FieldScanWebViewController: UIViewController, WKUIDelegate, W
 
         sheet.addAction(UIAlertAction(title: "Reset Sensor Workspace (Clear · Keep PUSR)", style: .destructive) { [weak self] _ in
             self?.webView?.evaluateJavaScript("window.__fieldscanResetSensorWorkspace && window.__fieldscanResetSensorWorkspace();", completionHandler: nil)
+        })
+
+        let hybridStateLabel = cfg.cloudAssistantEnabled ? "ON (Bedrock · Local Voice)" : "OFF (Local Only)"
+        sheet.addAction(UIAlertAction(title: "Hybrid Cloud AI: \(hybridStateLabel)", style: .default) { [weak self] _ in
+            let nextState = !cfg.cloudAssistantEnabled
+            cfg.cloudAssistantEnabled = nextState
+            if nextState {
+                if cfg.cloudAssistantTransport == "cloud_proxy" {
+                    cfg.cloudCatalogSyncEnabled = true
+                    _ = try? FieldScanCatalogClient.shared.setSyncEnabled(true)
+                }
+                LlamaServerBridge.shared.terminateEmbeddedLlamaIfRunning(reason: "Hybrid Cloud AI enabled (Metal GPU offloaded)")
+            }
+            self?.updatePillStatusLabel(mode: cfg.currentMode)
+            self?.webView?.evaluateJavaScript("window.refreshCatalogModalState && window.refreshCatalogModalState();", completionHandler: nil)
         })
 
         sheet.addAction(UIAlertAction(title: "iPad Autonomous Mode (127.0.0.1:8088 · No Mac)", style: .default) { [weak self] _ in

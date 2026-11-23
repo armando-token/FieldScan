@@ -52,10 +52,14 @@ public final class FieldScanConversationEngine {
         return slice
     }
 
-    public func recordTurn(userQuery: String, assistantReply: String, language: String) {
+    public func recordTurn(userQuery: String, assistantReply: String, language: String, visualSummaryStub: String? = nil) {
         let u = userQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        let a = assistantReply.trimmingCharacters(in: .whitespacesAndNewlines)
+        var a = assistantReply.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !u.isEmpty && !a.isEmpty else { return }
+        if let stub = visualSummaryStub?.trimmingCharacters(in: .whitespacesAndNewlines), !stub.isEmpty {
+            // Ephemeral visual slot: append compact <=40-token text summary; NEVER retain raw image bytes in history!
+            a = "\(stub) \(a)"
+        }
         historyLock.lock()
         lastDetectedLanguage = "en"
         _ = language
@@ -146,7 +150,7 @@ public final class FieldScanConversationEngine {
         return String(format: "%.2f", res)
     }
 
-    // MARK: - Full Query Execution Pipeline (iPad Air M4)
+    // MARK: - Full Query Execution Pipeline (iPad Air M4 — Hybrid Cloud Bedrock + Air-Gapped Local Fallback)
 
     public func executeQuery(
         query: String,
@@ -161,6 +165,8 @@ public final class FieldScanConversationEngine {
         catalogDescriptor: [String: Any]? = nil,
         sceneGeneration: Int = 1,
         turnId: String? = nil,
+        sessionKey: String? = nil,
+        onSpokenClause: ((String) -> Void)? = nil,
         describeDipFn: (Int) -> [String: Any]
     ) -> [String: Any] {
         let classified = Self.classifyIntent(query: query, zoneHint: zoneHint, defaultLanguage: "en")
@@ -217,6 +223,34 @@ public final class FieldScanConversationEngine {
                 "manual_section": NSNull(),
                 "citations": [],
             ]
+        }
+
+        // Hybrid Edge + Cloud Event-Driven Path (Direct On-Device Bedrock Keychain OR FieldScan Cloud Proxy; $0 local voice)
+        let cfg = FieldScanRuntimeConfig.shared
+        let syncTel = FieldScanCatalogClient.shared.getSyncTelemetry()
+        let directBedrockReady = (cfg.cloudAssistantTransport == "direct_bedrock") && FieldScanCatalogClient.shared.hasDirectBedrockToken()
+        let proxyCloudReady = (cfg.cloudAssistantTransport == "cloud_proxy") && ((syncTel["sync_enabled"] as? Bool) ?? false)
+        let hybridCloudReady = cfg.cloudAssistantEnabled && (directBedrockReady || proxyCloudReady)
+        if hybridCloudReady,
+           classified.subintent != "hearing_check",
+           Self.evaluateSimpleMath(query) == nil,
+           let hybridOut = tryExecuteHybridCloudTurn(
+               query: query,
+               classified: classified,
+               history: history,
+               zoneHint: zoneHint,
+               dipAddr: dipAddr,
+               visionTel: visionTel,
+               modbusTel: modbusTel,
+               rawCameraJpeg: rawCameraJpeg,
+               catalogDescriptor: catalogDescriptor,
+               preparedVisual: preparedVisual,
+               sceneGeneration: sceneGeneration,
+               sessionKey: sessionKey,
+               onSpokenClause: onSpokenClause,
+               describeDipFn: describeDipFn
+           ) {
+            return hybridOut
         }
 
         var replyText = ""
@@ -456,6 +490,207 @@ public final class FieldScanConversationEngine {
             "manual_page": primaryPage as Any,
             "manual_section": manualSection as Any,
             "citations": citations,
+        ]
+    }
+
+    // MARK: - Hybrid Edge + Cloud Orchestration (Local Visual Gate + ANE OCR + Dynamic Tool Loadout + Bedrock SSE)
+
+    private func tryExecuteHybridCloudTurn(
+        query: String,
+        classified: FieldScanClassifiedIntent,
+        history: [[String: String]],
+        zoneHint: String?,
+        dipAddr: Int,
+        visionTel: [String: Any],
+        modbusTel: [String: Any],
+        rawCameraJpeg: Data?,
+        catalogDescriptor: [String: Any]?,
+        preparedVisual: [String: Any],
+        sceneGeneration: Int,
+        sessionKey: String?,
+        onSpokenClause: ((String) -> Void)?,
+        describeDipFn: (Int) -> [String: Any]
+    ) -> [String: Any]? {
+        let cfg = FieldScanRuntimeConfig.shared
+        let forceVisual = (classified.intent == .sceneVision) || (zoneHint != nil && !(zoneHint!.isEmpty))
+        let gate = FieldScanVisionDetector.shared.evaluateVisualGating(
+            query: query,
+            rawJpeg: rawCameraJpeg,
+            visionTel: visionTel,
+            forceContext: forceVisual,
+            forceRoi: false
+        )
+
+        let liveContext = Self.buildSensorContext(
+            visionTel: visionTel,
+            modbusTel: modbusTel,
+            dipAddr: dipAddr,
+            describeDipFn: describeDipFn
+        )
+        let cachedDatasheet = FieldScanCopilotRegistry.buildCachedDatasheetContext(descriptor: catalogDescriptor)
+        let tools = FieldScanCopilotRegistry.shared.buildDynamicToolLoadout(
+            query: query,
+            descriptor: catalogDescriptor,
+            maxTools: 12
+        )
+
+        let sysPrompt = """
+        You are FieldScan AI, an industrial field engineering copilot running in Hybrid Edge+Cloud mode on an iPad Air M4.
+        Respond strictly in clear, natural English in 1 to 3 concise sentences suitable for hands-free spoken audio.
+        Use the provided native tools whenever the operator asks to manipulate the 3D Digital Twin, inspect a sub-assembly, open or close datasheet pages, switch camera views, inspect settings, or capture a closer ROI photo (camera__capture_roi).
+        Always include a brief 1-sentence spoken English confirmation alongside any tool call so the hands-free operator hears immediate feedback.
+        Voice transcripts come from live industrial ASR and may occasionally contain phonetic slips (for example "DAP" or "TIP" for "DIP", "beams" for "pins", "data sheet" for "datasheet") — interpret the operator's true technical intent cleanly.
+        Rely strictly on the verified datasheet context, live telemetry, and visible camera frame; never invent unverified SCADA/PLC readings, calibration claims, or out-of-range manual pages.
+        Modbus is strictly Read-Only FC03; visual DIP previews never change the authorized Modbus targetSlaveId.
+        """
+
+        var userLines: [String] = [
+            "Live Bench Telemetry:",
+            liveContext,
+        ]
+        if let ocr = gate.ocrText, !ocr.isEmpty {
+            userLines.append("On-Device ANE OCR Text Detected ($0 local): \(ocr)")
+        }
+        if let ta = preparedVisual["twin_action"] as? [String: Any],
+           let ct = ta["callout_title"] as? String,
+           let cb = ta["callout_body"] as? String {
+            userLines.append("3D Twin Pre-Focus Ready: \(ct) — \(cb)")
+        }
+        userLines.append("Operator Request: \(query)")
+        let userPrompt = userLines.joined(separator: "\n")
+
+        var streamedAnyClause = false
+        let clauseHandler: ((String) -> Void)? = onSpokenClause.map { cb in
+            return { clause in
+                let trimmed = clause.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    streamedAnyClause = true
+                    cb(trimmed)
+                }
+            }
+        }
+
+        var cloudResp: [String: Any]
+        do {
+            cloudResp = try FieldScanCatalogClient.shared.streamCloudAssistant(
+                systemPrompt: sysPrompt,
+                cachedContext: cachedDatasheet,
+                history: Array(history.suffix(6)),
+                userText: userPrompt,
+                imageB64: gate.attachContextFrame ? gate.contextJpegB64 : nil,
+                imageRole: "context",
+                roiImageB64: gate.attachRoiFrame ? gate.roiJpegB64 : nil,
+                tools: tools,
+                tier: cfg.cloudAssistantTier,
+                sessionKey: sessionKey,
+                maxTokens: 280,
+                temperature: 0.2,
+                onClause: clauseHandler
+            )
+        } catch {
+            // Seamless air-gapped degradation back to on-device local models/rules
+            return nil
+        }
+
+        var rawToolCalls = (cloudResp["tool_calls"] as? [[String: Any]]) ?? []
+        var validated = FieldScanCopilotRegistry.shared.validateStructuredToolCalls(rawToolCalls, descriptor: catalogDescriptor)
+
+        // On-demand visual escalation: if Cloud model requested `camera.capture_roi` and we haven't sent ROI yet, send crisp 768px ROI!
+        if validated.requestedRoiCapture, !gate.attachRoiFrame, let rawJpeg = rawCameraJpeg,
+           let roiB64 = FieldScanVisionDetector.shared.extractRoiJpegBase64(from: rawJpeg, visionTel: visionTel, maxDim: 768.0) {
+            let roiOcr = FieldScanVisionDetector.shared.recognizeVisibleTextOnANE(jpegData: rawJpeg)
+            var roiPrompt = "Follow-up crisp 768px ROI crop captured for focus=\(validated.roiFocus ?? "sensor"). Answer the operator's original question concisely: \(query)"
+            if let ocr = roiOcr, !ocr.isEmpty {
+                roiPrompt += "\nANE OCR detected: \(ocr)"
+            }
+            if let followup = try? FieldScanCatalogClient.shared.streamCloudAssistant(
+                systemPrompt: sysPrompt,
+                cachedContext: cachedDatasheet,
+                history: Array(history.suffix(6)),
+                userText: roiPrompt,
+                imageB64: nil,
+                imageRole: "roi",
+                roiImageB64: roiB64,
+                tools: tools,
+                tier: "frontier",
+                sessionKey: sessionKey,
+                maxTokens: 280,
+                temperature: 0.2,
+                onClause: clauseHandler
+            ) {
+                cloudResp = followup
+                rawToolCalls = (followup["tool_calls"] as? [[String: Any]]) ?? []
+                validated = FieldScanCopilotRegistry.shared.validateStructuredToolCalls(rawToolCalls, descriptor: catalogDescriptor)
+            }
+        }
+
+        var replyText = ((cloudResp["reply_text"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if replyText.isEmpty && !validated.actions.isEmpty {
+            replyText = "Done — updated the FieldScan display."
+        }
+        guard !replyText.isEmpty else { return nil }
+
+        let modelName = (cloudResp["model"] as? String) ?? "FieldScan Cloud"
+        let tierUsed = (cloudResp["tier_used"] as? String) ?? "fast"
+        let visualStub = cloudResp["visual_summary_stub"] as? String
+        let cachedTokens = (cloudResp["cached_tokens"] as? Int) ?? 0
+        recordTurn(userQuery: query, assistantReply: replyText, language: "en", visualSummaryStub: visualStub)
+
+        let twinAction = preparedVisual["twin_action"] as? [String: Any]
+        let twinActionV1 = preparedVisual["twin_action_v1"] as? [String: Any]
+        let maxPages = ((catalogDescriptor?["documents"] as? [[String: Any]])?.compactMap { $0["page_count"] as? Int }.max()) ?? 9
+        var primaryPage: Int? = nil
+        var openManual = false
+        var openManualLightbox = false
+        for act in validated.actions {
+            let aid = (act["id"] as? String) ?? ""
+            if aid == "manual.open_page" || aid == "manual.open_section",
+               let p = (act["params"] as? [String: Any])?["page"] as? Int {
+                primaryPage = max(1, min(maxPages, p))
+                openManual = true
+                openManualLightbox = true
+            }
+        }
+        let citations: [[String: Any]] = primaryPage.map { p in
+            [["page": p, "label": FieldScanManualNavigator.pageTitles[p] ?? "Page \(p) · Manual V1.1"]]
+        } ?? []
+
+        return [
+            "reply_text": replyText,
+            "model_used": "Hybrid Cloud (\(tierUsed) · \(modelName))",
+            "intent": classified.intent.rawValue,
+            "query_mode": classified.intent.rawValue,
+            "language": "en",
+            "clarification_required": false,
+            "probable_causes": [],
+            "recommended_actions": [],
+            "target_zone": NSNull(),
+            "explode_pcb": false,
+            "dip_bits": twinAction?["dip_bits"] ?? NSNull(),
+            "twin_action": twinAction as Any,
+            "twin_action_v1": twinActionV1 as Any,
+            "turn_id": preparedVisual["turn_id"] ?? "",
+            "scene_generation": preparedVisual["scene_generation"] ?? sceneGeneration,
+            "manifest_sha256": preparedVisual["manifest_sha256"] ?? "",
+            "open_manual": openManual,
+            "open_manual_lightbox": openManualLightbox,
+            "manual_page": primaryPage as Any,
+            "manual_section": NSNull(),
+            "citations": citations,
+            "structured_tool_actions": validated.actions,
+            "streamed_tts_already": streamedAnyClause,
+            "hybrid_telemetry": [
+                "tier_used": tierUsed,
+                "provider": cloudResp["provider"] ?? "bedrock",
+                "model": modelName,
+                "cached_tokens": cachedTokens,
+                "usage": cloudResp["usage"] ?? NSNull(),
+                "visual_gating_reason": gate.gatingReason,
+                "attached_context_frame": gate.attachContextFrame,
+                "attached_roi_frame": gate.attachRoiFrame || validated.requestedRoiCapture,
+                "ane_ocr_detected": gate.ocrText != nil,
+                "budget_remaining_tokens": cloudResp["budget_remaining_tokens"] ?? NSNull(),
+            ],
         ]
     }
 

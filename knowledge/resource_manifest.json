@@ -83,12 +83,12 @@
       "size_bytes": 3189
     },
     "static/app.js": {
-      "sha256": "7df2990038bf47a7d6fd6a0546443a69c638958e744fb27c24ff0eefcf5c749c",
-      "size_bytes": 358261
+      "sha256": "01c7176ce0692894524e301fa4deb50b33c208b5d2cfed42ec4855163e532ff0",
+      "size_bytes": 366158
     },
     "static/index.html": {
-      "sha256": "81e32250e498f74cb2003d5754153ed7592a27aa18ec2e27e9f2979713d24433",
-      "size_bytes": 43791
+      "sha256": "7646377cb3c3206c440bed2fe298576cfd28fe5f86ed322a98e1be0c1e2a4dd4",
+      "size_bytes": 46459
     },
     "static/styles.css": {
       "sha256": "a43d037dec91efc4b9783c0462260e45a94f51d82e668424ca75c915fdd864b7",
@@ -132,5 +132,5 @@
     }
   },
   "schema_version": 1,
-  "tree_sha256": "af7161765df121a74e86376a9010ab3f8aad2bc5e7139239773da3352dd8954a"
+  "tree_sha256": "cb0246b4aac0b12eb0729748543f77243a7a562742b4b2910775d59eba99e431"
 }

@@ -63,11 +63,11 @@
         <div class="ind-val red" id="scadaStatusBadge">OFF</div>
       </div>
     </div>
-    <div class="ind">
+    <div class="ind" id="pillAiHeader" role="button" tabindex="0" title="Configure Hybrid Cloud AI (Amazon Bedrock)" style="cursor:pointer;">
       <i data-lucide="cpu" class="ind-icon" style="color:var(--accent);"></i>
       <div class="ind-stack">
         <div class="ind-label">AI</div>
-        <div class="ind-val green" id="pillLatencyText">Ready</div>
+        <div class="ind-val green" id="pillLatencyText">Local</div>
       </div>
     </div>
     <div class="ind" id="pillAirplane">
@@ -282,6 +282,7 @@
       <div class="tools-grid">
         <button type="button" class="tool-card" id="btnConfigGateway"><i data-lucide="network"></i><span class="tool-name">PUSR Direct AP</span><span class="tool-desc">AP-First (:502)</span></button>
         <button type="button" class="tool-card" id="btnOpenCatalogModal"><i data-lucide="package-check"></i><span class="tool-name" id="catalogOriginLabel">Packages V1.1</span><span class="tool-desc">Cloud / Local Store</span><span class="catalog-update-dot" id="catalogUpdateDot" hidden></span></button>
+        <button type="button" class="tool-card" id="btnOpenBedrockSetup" style="border-color:rgba(16,185,129,0.55);"><i data-lucide="sparkles" style="color:var(--green);"></i><span class="tool-name">Hybrid AI · Bedrock</span><span class="tool-desc" id="toolsBedrockStatus">Claude Haiku 5.5</span></button>
         <button type="button" class="tool-card" id="btnToolsNewSensor" style="border-color:rgba(45,127,249,0.55);"><i data-lucide="scan-search" style="color:var(--accent);"></i><span class="tool-name">New Sensor</span><span class="tool-desc">Photo + Cloud</span></button>
         <button type="button" class="tool-card" id="btnToolsResetSensor" style="border-color:rgba(239,68,68,0.45);"><i data-lucide="rotate-ccw" style="color:var(--red);"></i><span class="tool-name">Reset Sensor</span><span class="tool-desc">Clear · Keep PUSR</span></button>
         <button type="button" class="tool-card" id="btnSensorPill"><i data-lucide="cpu"></i><span class="tool-name">Sensor Spec</span><span class="tool-desc">1:1 Datasheet</span></button>
@@ -501,6 +502,11 @@
             <span>Enable HTTPS Cloud Catalog Sync</span>
           </label>
           <span class="meta-badge" id="catalogEgressBadge">Strict Local Only · 0 HTTPS reqs</span>
+          <label class="catalog-toggle-label" for="toggleHybridCloudAI" style="margin-top:4px;">
+            <input type="checkbox" id="toggleHybridCloudAI" />
+            <span>Hybrid Cloud AI (Bedrock · Local Voice)</span>
+          </label>
+          <span class="meta-badge" id="hybridAiStatusBadge">AI: Local Offline · $0 Voice</span>
         </div>
         <div class="catalog-policy-actions">
           <button type="button" class="chip-btn" id="btnImportSignedPackage">Import .zip</button>
@@ -534,6 +540,29 @@
       <div class="catalog-status-box" id="catalogCloudResultBox">
         Tap "Download Latest Version" to connect automatically and fetch the newest Ed25519-verified manual &amp; 3D twin. Bundled TZ THT-02 V1.1 remains ready 100% offline.
       </div>
+
+      <details class="catalog-advanced-details" id="directBedrockDetails" open>
+        <summary>Hybrid AI · Direct Amazon Bedrock (iPad Keychain Test)</summary>
+        <div class="catalog-form-row" style="flex-wrap:wrap;gap:6px;">
+          <select id="selectAssistantTransport" class="catalog-input" aria-label="Hybrid AI Transport">
+            <option value="direct_bedrock">Direct iPad -&gt; Amazon Bedrock (Keychain Test)</option>
+            <option value="cloud_proxy">FieldScan Cloud Proxy (Production)</option>
+          </select>
+          <select id="selectBedrockProvider" class="catalog-input" aria-label="Bedrock API Dialect">
+            <option value="bedrock">Bedrock Converse API (Recommended)</option>
+            <option value="bedrock_mantle">Bedrock Mantle API</option>
+          </select>
+          <input type="text" id="inputBedrockRegion" class="catalog-input catalog-input-sm" value="us-east-1" placeholder="us-east-1" autocomplete="off" />
+        </div>
+        <div class="catalog-form-row" style="flex-wrap:wrap;gap:6px;margin-top:6px;">
+          <input type="text" id="inputBedrockFastModel" class="catalog-input" value="us.anthropic.claude-haiku-5-5" placeholder="Fast model ID (us.anthropic.claude-haiku-5-5)" autocomplete="off" />
+          <input type="text" id="inputBedrockFrontierModel" class="catalog-input" value="us.anthropic.claude-sonnet-5-5" placeholder="Frontier model ID (optional us.anthropic.claude-sonnet-5-5)" autocomplete="off" />
+        </div>
+        <div class="catalog-form-row" style="margin-top:6px;">
+          <input type="password" id="inputBedrockDirectToken" class="catalog-input" placeholder="AWS_BEARER_TOKEN_BEDROCK (stored in iPad Keychain only)" autocomplete="off" />
+          <button type="button" class="chip-btn chip-btn-cv active" id="btnSaveTestBedrock">Save &amp; Test Bedrock</button>
+        </div>
+      </details>
 
       <details class="catalog-advanced-details">
         <summary>Advanced / Custom Server Settings</summary>
@@ -664,6 +693,6 @@
 
 <script src="/static/vendor/lucide.min.js"></script>
 <script src="/static/vendor/uPlot.iife.min.js"></script>
-<script type="module" src="/static/app.js?v=20261120v16"></script>
+<script type="module" src="/static/app.js?v=20261122v19"></script>
 </body>
 </html>

@@ -13,13 +13,14 @@ from pathlib import Path
 import re
 import secrets
 import sqlite3
+import threading
 import time
 from typing import Any
 import uuid
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from fieldscan_cloud import get_release_revision
 from fieldscan_cloud.config import ApiConfig, load_api_config
@@ -60,6 +61,67 @@ _DEFAULT_ASSISTANT_SYSTEM_PROMPT = (
     "and 3D Digital Twin guided repairs. Answer concisely, accurately, and strictly grounded in the provided "
     "context, datasheet citations, and camera frame. Never invent unverified registers or measurements."
 )
+_FRONTIER_VISUAL_ESCALATION_RE = re.compile(
+    r"\b(corrosi\w*|burn\w*|charred|melted|damage\w*|broken|frayed|short\s*circuit|"
+    r"solder|pcb\s+fault|diagnos\w*\s+fault|root\s+cause|compare|multi[\-\s]?step|inspect\s+closely|"
+    r"read\s+the\s+label|serial\s+number|part\s+number|identify\s+this)\b",
+    re.IGNORECASE,
+)
+
+
+class _SessionBudgetTracker:
+    """Thread-safe rolling 1-hour token guardrail per device/session key."""
+
+    def __init__(self, window_sec: float = 3600.0) -> None:
+        self._lock = threading.Lock()
+        self._window_sec = window_sec
+        self._buckets: dict[str, tuple[float, int]] = {}
+
+    def check_remaining(self, key: str, budget: int) -> int:
+        now = time.monotonic()
+        with self._lock:
+            ts, used = self._buckets.get(key, (now, 0))
+            if (now - ts) >= self._window_sec:
+                self._buckets[key] = (now, 0)
+                return budget
+            return max(0, budget - used)
+
+    def record_usage(self, key: str, tokens: int, budget: int) -> int:
+        now = time.monotonic()
+        add = max(0, int(tokens))
+        with self._lock:
+            ts, used = self._buckets.get(key, (now, 0))
+            if (now - ts) >= self._window_sec:
+                ts, used = now, 0
+            new_used = used + add
+            self._buckets[key] = (ts, new_used)
+            return max(0, budget - new_used)
+
+
+def _build_visual_summary_stub(reply_text: str, *, image_role: str, has_roi: bool) -> str:
+    """Produce a compact <=40-token text stub so clients purge binary images from chat history."""
+    cleaned = " ".join((reply_text or "").split())
+    words = cleaned.split()[:26]
+    snippet = " ".join(words)
+    if len(words) >= 26:
+        snippet += "..."
+    tag = "CONTEXT+ROI" if has_roi else ("ROI" if image_role == "roi" else "CONTEXT")
+    return f"[VISUAL_{tag}: {snippet or 'Frame inspected'}]"
+
+
+def _decode_and_encode_b64_image(raw_b64_in: str, *, media_type: str, max_dim: int) -> tuple[str, str]:
+    raw_b64 = raw_b64_in.strip()
+    if raw_b64.startswith("data:") and "," in raw_b64:
+        raw_b64 = raw_b64.split(",", 1)[1].strip()
+    try:
+        raw_bytes = base64.b64decode(raw_b64, validate=True)
+    except (binascii.Error, ValueError):
+        raise ApiAppError(422, "INVALID_IMAGE", "image_b64 is not valid base64")
+    try:
+        out_fmt = "PNG" if media_type == "image/png" else "JPEG"
+        return encode_image_bytes_for_vlm(raw_bytes, max_dim=max_dim, out_format=out_fmt)
+    except VlmSynthesisError:
+        raise ApiAppError(422, "INVALID_IMAGE", "Invalid or unsupported image attachment")
 
 
 class ApiAppError(Exception):
@@ -173,8 +235,14 @@ def create_app(
     config: ApiConfig | None = None,
     *,
     assistant_client: VlmClient | None = None,
+    assistant_frontier_client: VlmClient | None = None,
 ) -> FastAPI:
-    state: dict[str, Any] = {"config": config, "assistant_client": assistant_client}
+    state: dict[str, Any] = {
+        "config": config,
+        "assistant_client": assistant_client,
+        "assistant_frontier_client": assistant_frontier_client,
+        "budget_tracker": _SessionBudgetTracker(),
+    }
 
     def _get_config() -> ApiConfig:
         if state["config"] is None:
@@ -195,6 +263,41 @@ def create_app(
         )
         state["assistant_client"] = client
         return client
+
+    def _get_assistant_frontier_client(cfg: ApiConfig) -> VlmClient | None:
+        if state["assistant_frontier_client"] is not None:
+            return state["assistant_frontier_client"]
+        if not cfg.assistant_enabled or not cfg.assistant_api_key or not cfg.assistant_frontier_model:
+            return None
+        client = VlmClient(
+            provider=cfg.assistant_provider,
+            api_url=cfg.assistant_api_url,
+            model=cfg.assistant_frontier_model,
+            api_key=cfg.assistant_api_key,
+            timeout_sec=cfg.assistant_timeout_sec,
+        )
+        state["assistant_frontier_client"] = client
+        return client
+
+    def _select_assistant_client_and_tier(
+        cfg: ApiConfig,
+        req: AssistantChatRequest,
+    ) -> tuple[VlmClient, str]:
+        fast_client = _get_assistant_client(cfg)
+        if not cfg.assistant_enabled or fast_client is None:
+            raise ApiAppError(503, "ASSISTANT_DISABLED", "Remote AI assistant is not enabled on this server")
+        frontier_client = _get_assistant_frontier_client(cfg)
+        if frontier_client is None or req.tier == "fast":
+            return fast_client, "fast"
+        if req.tier == "frontier":
+            return frontier_client, "frontier"
+        # Auto cascade: escalate ~15% complex visual/ROI fault diagnostics to Frontier tier
+        wants_frontier = bool(req.roi_image_b64) or req.image_role == "roi" or (
+            bool(req.image_b64) and bool(_FRONTIER_VISUAL_ESCALATION_RE.search(req.user_text))
+        )
+        if wants_frontier:
+            return frontier_client, "frontier"
+        return fast_client, "fast"
 
     def _open_db() -> sqlite3.Connection:
         cfg = _get_config()
@@ -236,7 +339,7 @@ def create_app(
         cfg = _get_config()
         body_limit = (
             cfg.assistant_max_body_bytes
-            if request.url.path == "/v1/assistant/chat"
+            if request.url.path in {"/v1/assistant/chat", "/v1/assistant/chat/stream"}
             else cfg.max_body_bytes
         )
         cl = request.headers.get("content-length")
@@ -662,38 +765,62 @@ def create_app(
             enabled=is_ready,
             provider=cfg.assistant_provider if is_ready else None,
             model=cfg.assistant_model if is_ready else None,
+            frontier_model=cfg.assistant_frontier_model if is_ready else None,
             vision_supported=True,
+            streaming_supported=True,
+            native_tools_supported=True,
+            prompt_caching_enabled=bool(cfg.assistant_prompt_caching),
             max_image_bytes=cfg.assistant_max_body_bytes,
+            session_token_budget=cfg.assistant_session_token_budget,
         )
+
+    def _prepare_assistant_invocation(
+        req: AssistantChatRequest,
+        auth: dict[str, Any],
+    ) -> tuple[ApiConfig, VlmClient, str, str, list[tuple[str, str]], str, list[dict[str, str]], int, bool]:
+        cfg = _get_config()
+        client, tier_used = _select_assistant_client_and_tier(cfg, req)
+        budget_key = f"{auth['tenant_id']}:{req.session_key or auth['credential_id']}"
+        tracker: _SessionBudgetTracker = state["budget_tracker"]
+        remaining = tracker.check_remaining(budget_key, cfg.assistant_session_token_budget)
+        if remaining <= 0:
+            raise ApiAppError(
+                429,
+                "BUDGET_EXCEEDED",
+                "Session cloud token budget reached; continuing in offline local mode.",
+                headers={"Retry-After": "60"},
+            )
+
+        encoded_images: list[tuple[str, str]] = []
+        if req.image_b64:
+            max_dim = cfg.assistant_roi_image_dim if req.image_role == "roi" else cfg.assistant_max_image_dim
+            encoded_images.append(
+                _decode_and_encode_b64_image(req.image_b64, media_type=req.image_media_type, max_dim=max_dim)
+            )
+        if req.roi_image_b64:
+            encoded_images.append(
+                _decode_and_encode_b64_image(
+                    req.roi_image_b64,
+                    media_type=req.roi_image_media_type,
+                    max_dim=cfg.assistant_roi_image_dim,
+                )
+            )
+
+        effective_max_tokens = min(req.max_tokens or cfg.assistant_max_tokens, cfg.assistant_max_tokens)
+        sys_prompt = (req.system_prompt or "").strip() or _DEFAULT_ASSISTANT_SYSTEM_PROMPT
+        history = [{"role": m.role, "content": m.content} for m in req.messages]
+        use_cache = bool(cfg.assistant_prompt_caching and req.enable_prompt_caching)
+        return cfg, client, tier_used, budget_key, encoded_images, sys_prompt, history, effective_max_tokens, use_cache
 
     @app.post("/v1/assistant/chat", response_model=AssistantChatResponse)
     def post_assistant_chat(
         req: AssistantChatRequest,
         auth: dict[str, Any] = Depends(require_auth),
     ):
-        cfg = _get_config()
-        client = _get_assistant_client(cfg)
-        if not cfg.assistant_enabled or client is None:
-            raise ApiAppError(503, "ASSISTANT_DISABLED", "Remote AI assistant is not enabled on this server")
-
-        encoded_images: list[tuple[str, str]] = []
-        if req.image_b64:
-            raw_b64 = req.image_b64.strip()
-            if raw_b64.startswith("data:") and "," in raw_b64:
-                raw_b64 = raw_b64.split(",", 1)[1].strip()
-            try:
-                raw_bytes = base64.b64decode(raw_b64, validate=True)
-            except (binascii.Error, ValueError):
-                raise ApiAppError(422, "INVALID_IMAGE", "image_b64 is not valid base64")
-            try:
-                out_fmt = "PNG" if req.image_media_type == "image/png" else "JPEG"
-                encoded_images.append(encode_image_bytes_for_vlm(raw_bytes, max_dim=1024, out_format=out_fmt))
-            except VlmSynthesisError:
-                raise ApiAppError(422, "INVALID_IMAGE", "Invalid or unsupported image attachment")
-
-        effective_max_tokens = min(req.max_tokens or cfg.assistant_max_tokens, cfg.assistant_max_tokens)
-        sys_prompt = (req.system_prompt or "").strip() or _DEFAULT_ASSISTANT_SYSTEM_PROMPT
-        history = [{"role": m.role, "content": m.content} for m in req.messages]
+        cfg, client, tier_used, budget_key, encoded_images, sys_prompt, history, effective_max_tokens, use_cache = (
+            _prepare_assistant_invocation(req, auth)
+        )
+        tracker: _SessionBudgetTracker = state["budget_tracker"]
 
         t0 = time.monotonic()
         try:
@@ -702,6 +829,9 @@ def create_app(
                 user_prompt=req.user_text,
                 history=history,
                 encoded_images=encoded_images,
+                cached_context=req.cached_context,
+                tools=req.tools,
+                enable_prompt_caching=use_cache,
                 max_tokens=effective_max_tokens,
                 temperature=req.temperature,
             )
@@ -724,12 +854,107 @@ def create_app(
             raise ApiAppError(502, "ASSISTANT_UPSTREAM_ERROR", f"Remote AI provider error ({exc.code})")
 
         elapsed_ms = max(1, int(round((time.monotonic() - t0) * 1000.0)))
+        usage = res.get("usage")
+        total_tok = int((usage or {}).get("total_tokens") or 0)
+        budget_rem = tracker.record_usage(budget_key, total_tok, cfg.assistant_session_token_budget)
+        reply_text = str(res.get("reply_text") or "")
+        vis_stub = (
+            _build_visual_summary_stub(reply_text, image_role=req.image_role, has_roi=bool(req.roi_image_b64))
+            if encoded_images
+            else None
+        )
         return AssistantChatResponse(
-            reply_text=str(res["reply_text"]),
+            reply_text=reply_text,
             model=str(res["model"]),
             provider=str(res["provider"]),
-            usage=res.get("usage"),
+            tier_used=tier_used,
+            tool_calls=list(res.get("tool_calls") or []),
+            usage=usage,
+            cached_tokens=int(res.get("cached_tokens") or 0),
+            cache_creation_tokens=int(res.get("cache_creation_tokens") or 0),
+            visual_summary_stub=vis_stub,
+            budget_remaining_tokens=budget_rem,
             latency_ms=elapsed_ms,
+        )
+
+    @app.post("/v1/assistant/chat/stream")
+    def post_assistant_chat_stream(
+        req: AssistantChatRequest,
+        auth: dict[str, Any] = Depends(require_auth),
+    ):
+        cfg, client, tier_used, budget_key, encoded_images, sys_prompt, history, effective_max_tokens, use_cache = (
+            _prepare_assistant_invocation(req, auth)
+        )
+        tracker: _SessionBudgetTracker = state["budget_tracker"]
+        has_images = bool(encoded_images)
+
+        def _sse(event_name: str, data_obj: dict[str, Any]) -> str:
+            return f"event: {event_name}\ndata: {json.dumps(data_obj, separators=(',', ':'))}\n\n"
+
+        def _event_gen():
+            t0 = time.monotonic()
+            yield _sse("meta", {"tier_used": tier_used, "model": client.model, "provider": client.provider})
+            try:
+                for ev in client.stream_chat(
+                    system_prompt=sys_prompt,
+                    user_prompt=req.user_text,
+                    history=history,
+                    encoded_images=encoded_images,
+                    cached_context=req.cached_context,
+                    tools=req.tools,
+                    enable_prompt_caching=use_cache,
+                    max_tokens=effective_max_tokens,
+                    temperature=req.temperature,
+                ):
+                    etype = ev.get("type")
+                    if etype == "delta" and ev.get("text"):
+                        yield _sse("delta", {"text": str(ev["text"])})
+                    elif etype == "tool_call" and ev.get("tool_call"):
+                        yield _sse("tool_call", {"tool_call": ev["tool_call"]})
+                    elif etype == "done":
+                        elapsed_ms = max(1, int(round((time.monotonic() - t0) * 1000.0)))
+                        usage = ev.get("usage")
+                        total_tok = int((usage or {}).get("total_tokens") or 0)
+                        budget_rem = tracker.record_usage(budget_key, total_tok, cfg.assistant_session_token_budget)
+                        reply_text = str(ev.get("reply_text") or "")
+                        vis_stub = (
+                            _build_visual_summary_stub(
+                                reply_text,
+                                image_role=req.image_role,
+                                has_roi=bool(req.roi_image_b64),
+                            )
+                            if has_images
+                            else None
+                        )
+                        yield _sse(
+                            "done",
+                            {
+                                "reply_text": reply_text,
+                                "model": str(ev.get("model") or client.model),
+                                "provider": str(ev.get("provider") or client.provider),
+                                "tier_used": tier_used,
+                                "tool_calls": list(ev.get("tool_calls") or []),
+                                "usage": usage,
+                                "cached_tokens": int(ev.get("cached_tokens") or 0),
+                                "cache_creation_tokens": int(ev.get("cache_creation_tokens") or 0),
+                                "visual_summary_stub": vis_stub,
+                                "budget_remaining_tokens": budget_rem,
+                                "latency_ms": elapsed_ms,
+                            },
+                        )
+            except VlmSynthesisError as exc:
+                logger.warning(
+                    "Remote assistant stream failure tenant=%s provider=%s code=%s",
+                    auth["tenant_id"],
+                    cfg.assistant_provider,
+                    exc.code,
+                )
+                yield _sse("error", {"code": exc.code, "message": f"Remote AI provider error ({exc.code})"})
+
+        return StreamingResponse(
+            _event_gen(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
     return app

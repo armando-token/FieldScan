@@ -1,6 +1,9 @@
 import Foundation
 import CoreGraphics
 import Vision
+#if canImport(ImageIO)
+import ImageIO
+#endif
 #if canImport(UIKit)
 import UIKit
 #endif
@@ -55,6 +58,9 @@ public final class FieldScanVisionDetector {
     private var hasLock: Bool = false
     private var hasDipLock: Bool = false
     private var holdFrames: Int = 0
+    private var lastCloudFrameDHash: UInt64 = 0
+    private var hasSentCloudFrame: Bool = false
+    private var lastCloudFrameUptime: TimeInterval = 0
 
     public init() {}
 
@@ -63,6 +69,8 @@ public final class FieldScanVisionDetector {
         hasLock = false
         hasDipLock = false
         holdFrames = 0
+        hasSentCloudFrame = false
+        lastCloudFrameDHash = 0
         lock.unlock()
     }
 
@@ -949,5 +957,294 @@ public final class FieldScanVisionDetector {
             return "moderately textured matte finish"
         }
         return "smooth uniform finish"
+    }
+
+    // MARK: - Local Visual Change Gating (V3/V4), ROI Cropper & Apple Vision ANE OCR ($0 Tokens)
+
+    public struct VisualGateDecision {
+        public let attachContextFrame: Bool
+        public let attachRoiFrame: Bool
+        public let contextJpegB64: String?
+        public let roiJpegB64: String?
+        public let gatingReason: String
+        public let sceneChanged: Bool
+        public let dhashHex: String
+        public let ocrText: String?
+    }
+
+    public static let industrialOcrCustomWords: [String] = [
+        "TZONE", "TZ", "THT-02", "TZ-THT-02", "THT-03R", "SHT30", "SHT3X",
+        "RS-485", "RS485", "MODBUS", "RTU", "SW1", "DIP-8", "0x7FFF", "7FFFH",
+        "USR-DR164", "PUSR", "9600", "8N1", "5-24V", "DC", "GND", "CRC-16",
+    ]
+
+    /// Fast 9x8 perceptual difference hash (`dHash64`, < 0.15 ms) for local Visual Change Gating.
+    public static func computeDHash64(_ cgImage: CGImage) -> UInt64 {
+        let w = 9
+        let h = 8
+        var gray = [UInt8](repeating: 0, count: w * h)
+        let cs = CGColorSpaceCreateDeviceGray()
+        let ok = gray.withUnsafeMutableBytes { ptr -> Bool in
+            guard let base = ptr.baseAddress,
+                  let ctx = CGContext(
+                      data: base,
+                      width: w,
+                      height: h,
+                      bitsPerComponent: 8,
+                      bytesPerRow: w,
+                      space: cs,
+                      bitmapInfo: CGImageAlphaInfo.none.rawValue
+                  ) else { return false }
+            ctx.interpolationQuality = .low
+            ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
+            return true
+        }
+        guard ok else { return 0 }
+        var hash: UInt64 = 0
+        var bit: UInt64 = 0
+        for y in 0..<h {
+            let row = y * w
+            for x in 0..<(w - 1) {
+                if gray[row + x] > gray[row + x + 1] {
+                    hash |= (UInt64(1) << bit)
+                }
+                bit += 1
+            }
+        }
+        return hash
+    }
+
+    public static func hammingDistance(_ a: UInt64, _ b: UInt64) -> Int {
+        return (a ^ b).nonzeroBitCount
+    }
+
+    private static func decodeCGImage(from jpegData: Data) -> CGImage? {
+        guard !jpegData.isEmpty else { return nil }
+        #if canImport(UIKit)
+        return UIImage(data: jpegData)?.cgImage
+        #else
+        if let src = CGImageSourceCreateWithData(jpegData as CFData, nil) {
+            return CGImageSourceCreateImageAtIndex(src, 0, nil)
+        }
+        return nil
+        #endif
+    }
+
+    /// Downscales a `CGImage` to JPEG base64 bounded to `maxDim` pixels (512 px for V3 context, 768 px for V4 ROI).
+    public static func encodeCGImageToJpegB64(_ cgImage: CGImage, maxDim: CGFloat, quality: CGFloat = 0.84) -> String? {
+        #if canImport(UIKit)
+        let img = UIImage(cgImage: cgImage)
+        let w = max(1.0, img.size.width)
+        let h = max(1.0, img.size.height)
+        let scale = min(1.0, maxDim / max(w, h))
+        let targetSize = CGSize(width: max(1.0, (w * scale).rounded()), height: max(1.0, (h * scale).rounded()))
+        let fmt = UIGraphicsImageRendererFormat.default()
+        fmt.scale = 1.0
+        fmt.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: targetSize, format: fmt)
+        let scaled = renderer.image { _ in
+            img.draw(in: CGRect(origin: .zero, size: targetSize))
+        }
+        return scaled.jpegData(compressionQuality: quality)?.base64EncodedString()
+        #else
+        let w = max(1, cgImage.width)
+        let h = max(1, cgImage.height)
+        let scale = min(1.0, Double(maxDim) / Double(max(w, h)))
+        let tw = max(1, Int((Double(w) * scale).rounded()))
+        let th = max(1, Int((Double(h) * scale).rounded()))
+        let cs = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: tw,
+            height: th,
+            bitsPerComponent: 8,
+            bytesPerRow: tw * 4,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        ctx.interpolationQuality = .high
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: tw, height: th))
+        guard let outImg = ctx.makeImage() else { return nil }
+        let mutableData = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(mutableData, "public.jpeg" as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(dest, outImg, [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return (mutableData as Data).base64EncodedString()
+        #endif
+    }
+
+    /// Crops a crisp high-resolution ROI (bounded to `maxDim`, default 768 px) around the localized sensor/DIP region.
+    public func extractRoiJpegBase64(
+        from jpegData: Data?,
+        visionTel: [String: Any],
+        maxDim: CGFloat = 768.0
+    ) -> String? {
+        guard let data = jpegData, let cgImage = Self.decodeCGImage(from: data) else { return nil }
+        let imgW = Double(cgImage.width)
+        let imgH = Double(cgImage.height)
+        guard imgW >= 120 && imgH >= 90 else {
+            return Self.encodeCGImageToJpegB64(cgImage, maxDim: maxDim, quality: 0.88)
+        }
+
+        // Map localized center (output coordinate space 960x540) to raw image pixels
+        let outW = 960.0
+        let outH = 540.0
+        let cxNorm: Double
+        let cyNorm: Double
+        let boxFrac: Double
+        if let dipPt = visionTel["dip_focus_point"] as? [Int], dipPt.count == 2 {
+            cxNorm = Double(dipPt[0]) / outW
+            cyNorm = Double(dipPt[1]) / outH
+            boxFrac = 0.42
+        } else if (visionTel["detected"] as? Bool) == true,
+                  let cx = (visionTel["center_x"] as? Double) ?? (visionTel["cx"] as? Double),
+                  let cy = (visionTel["center_y"] as? Double) ?? (visionTel["cy"] as? Double) {
+            cxNorm = cx / outW
+            cyNorm = cy / outH
+            boxFrac = 0.56
+        } else {
+            cxNorm = 0.5
+            cyNorm = 0.5
+            boxFrac = 0.62
+        }
+
+        let cropW = max(256.0, min(imgW, imgW * boxFrac))
+        let cropH = max(256.0, min(imgH, imgH * boxFrac))
+        let x0 = max(0.0, min(imgW - cropW, cxNorm * imgW - cropW * 0.5))
+        let y0 = max(0.0, min(imgH - cropH, cyNorm * imgH - cropH * 0.5))
+        let cropRect = CGRect(x: x0.rounded(), y: y0.rounded(), width: cropW.rounded(), height: cropH.rounded())
+        let cropped = cgImage.cropping(to: cropRect) ?? cgImage
+        return Self.encodeCGImageToJpegB64(cropped, maxDim: maxDim, quality: 0.88)
+    }
+
+    /// Runs on-device Apple Vision `VNRecognizeTextRequest` on the M4 Neural Engine ($0 tokens)
+    /// to extract printed model numbers, wiring codes, or PCB silkscreen markings.
+    public func recognizeVisibleTextOnANE(
+        jpegData: Data?,
+        extraCustomWords: [String] = []
+    ) -> String? {
+        guard let data = jpegData, let cgImage = Self.decodeCGImage(from: data) else { return nil }
+        let req = VNRecognizeTextRequest()
+        req.recognitionLevel = .accurate
+        req.usesLanguageCorrection = false
+        req.recognitionLanguages = ["en-US"]
+        req.customWords = Self.industrialOcrCustomWords + extraCustomWords
+        let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+        do {
+            try handler.perform([req])
+        } catch {
+            return nil
+        }
+        guard let obs = req.results, !obs.isEmpty else { return nil }
+        let lines = obs.compactMap { item -> String? in
+            guard let top = item.topCandidates(1).first, top.confidence >= 0.45 else { return nil }
+            let clean = top.string.trimmingCharacters(in: .whitespacesAndNewlines)
+            return clean.count >= 2 ? clean : nil
+        }
+        guard !lines.isEmpty else { return nil }
+        return String(lines.prefix(10).joined(separator: " | ").prefix(280))
+    }
+
+    /// Local Visual Change Gating (Deep Research V3/V4 strategy):
+    /// Sends 0 image tokens on purely verbal/datasheet turns, a 512px keyframe on visual/deictic queries
+    /// or significant steady scene changes, and adds a 768px ROI crop on close fault/label/DIP queries.
+    public func evaluateVisualGating(
+        query: String,
+        rawJpeg: Data?,
+        visionTel: [String: Any],
+        forceContext: Bool = false,
+        forceRoi: Bool = false
+    ) -> VisualGateDecision {
+        guard let data = rawJpeg, !data.isEmpty, let cgImage = Self.decodeCGImage(from: data) else {
+            return VisualGateDecision(
+                attachContextFrame: false,
+                attachRoiFrame: false,
+                contextJpegB64: nil,
+                roiJpegB64: nil,
+                gatingReason: "no_camera_frame",
+                sceneChanged: false,
+                dhashHex: "0",
+                ocrText: nil
+            )
+        }
+
+        let norm = FieldScanManualNavigator.stripAccentsLower(query)
+        let dhash = Self.computeDHash64(cgImage)
+        let dhashHex = String(format: "%016llx", dhash)
+        let handOccluded = (visionTel["hand_detected"] as? Bool) ?? false
+        let sharpness = (visionTel["sharpness_score"] as? Double) ?? 30.0
+        let anomalyDetected = (visionTel["anomaly_detected"] as? Bool) ?? false
+        let now = ProcessInfo.processInfo.systemUptime
+
+        lock.lock()
+        let prevSent = hasSentCloudFrame
+        let prevHash = lastCloudFrameDHash
+        let prevUptime = lastCloudFrameUptime
+        lock.unlock()
+
+        let hamming = prevSent ? Self.hammingDistance(dhash, prevHash) : 64
+        let sceneChanged = !prevSent || hamming >= 10
+
+        let visualTrigger = norm.range(
+            of: "\\b(see|look|camera|frame|photo|image|this|here|under|carpet|floor|desk|color|what\\s+is|identify|label|sticker|barcode|serial|wire|wiring|cable|burn|corros|damage|broken|fault|frayed|solder|pcb|dip|dap|tip|pin|pins|beam|beams|switch|switches|open|stain|patch|inspect|wrong\\s+with|hand|hands|finger|fingers|holding|pointing|front|up|down|position|positions|showing|check|verify)\\b",
+            options: .regularExpression
+        ) != nil
+        let roiTrigger = forceRoi || norm.range(
+            of: "\\b(label|sticker|barcode|serial|part\\s+number|dip|dap|tip|switch|switches|pin|pins|beam|beams|up|down|solder|corros|burn|frayed|damage|broken|fault|crack|stain|close|zoom|read\\s+it|identify\\s+this|inspect\\s+closely)\\b",
+            options: .regularExpression
+        ) != nil
+
+        let attachContext: Bool
+        let reason: String
+        if forceContext || forceRoi {
+            attachContext = true
+            reason = forceRoi ? "forced_roi_followup" : "forced_visual"
+        } else if visualTrigger || anomalyDetected {
+            attachContext = true
+            reason = anomalyDetected ? "local_anomaly_trigger" : "visual_deictic_query"
+        } else if sceneChanged && !handOccluded && sharpness >= 12.0 && (now - prevUptime) >= 45.0 && norm.contains("sensor") {
+            attachContext = true
+            reason = "steady_scene_change_dhash_\(hamming)"
+        } else {
+            attachContext = false
+            reason = "text_only_saved_image_tokens"
+        }
+
+        guard attachContext else {
+            return VisualGateDecision(
+                attachContextFrame: false,
+                attachRoiFrame: false,
+                contextJpegB64: nil,
+                roiJpegB64: nil,
+                gatingReason: reason,
+                sceneChanged: sceneChanged,
+                dhashHex: dhashHex,
+                ocrText: nil
+            )
+        }
+
+        let ctxB64 = Self.encodeCGImageToJpegB64(cgImage, maxDim: 512.0, quality: 0.84)
+        let roiB64 = roiTrigger ? extractRoiJpegBase64(from: data, visionTel: visionTel, maxDim: 768.0) : nil
+        // Run $0 local Apple Vision ANE OCR whenever visual inspection/label reading occurs
+        let ocrText = (roiTrigger || norm.range(of: "\\b(label|serial|model|part|read|identify|text|sticker|sensor)\\b", options: .regularExpression) != nil)
+            ? recognizeVisibleTextOnANE(jpegData: data)
+            : nil
+
+        lock.lock()
+        hasSentCloudFrame = true
+        lastCloudFrameDHash = dhash
+        lastCloudFrameUptime = now
+        lock.unlock()
+
+        return VisualGateDecision(
+            attachContextFrame: ctxB64 != nil,
+            attachRoiFrame: roiB64 != nil,
+            contextJpegB64: ctxB64,
+            roiJpegB64: roiB64,
+            gatingReason: reason,
+            sceneChanged: sceneChanged,
+            dhashHex: dhashHex,
+            ocrText: ocrText
+        )
     }
 }

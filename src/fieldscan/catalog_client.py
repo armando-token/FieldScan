@@ -65,6 +65,19 @@ class FieldScanCatalogClient:
         self._last_health_status: str = "unchecked"
         self._sync_logs: deque[dict[str, Any]] = deque(maxlen=100)
         self._ui_attempt_seq = 0
+        # Hybrid Cloud Assistant state (opt-in; defaults disabled on boot for M4-BASE-01 offline parity)
+        self._cloud_assistant_enabled: bool = False
+        self._cloud_assistant_tier: str = "auto"
+        self._cloud_assistant_streaming: bool = True
+        self._assistant_calls: int = 0
+        self._assistant_total_tokens: int = 0
+        self._assistant_cached_tokens: int = 0
+        self._assistant_last_latency_ms: int = 0
+        self._assistant_last_tier: str = "local"
+        self._assistant_last_model: str = ""
+        self._assistant_last_provider: str = ""
+        self._assistant_budget_remaining: int | None = None
+        self._assistant_last_error: str | None = None
 
         if base_url:
             self.configure_endpoint(base_url, sync_enabled=sync_enabled)
@@ -568,3 +581,118 @@ class FieldScanCatalogClient:
             "reused_cached": False,
             "package": installed,
         }
+
+    # ------------------------------------------------------------------
+    # Hybrid Cloud AI Assistant (`/v1/assistant/status`, `/chat`, `/chat/stream`)
+    # ------------------------------------------------------------------
+
+    def configure_assistant(
+        self,
+        *,
+        enabled: bool | None = None,
+        tier: str | None = None,
+        streaming: bool | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            if enabled is not None:
+                self._cloud_assistant_enabled = bool(enabled)
+            if tier is not None:
+                clean = str(tier).strip().lower()
+                self._cloud_assistant_tier = clean if clean in ("auto", "fast", "frontier") else "auto"
+            if streaming is not None:
+                self._cloud_assistant_streaming = bool(streaming)
+            return self.get_assistant_telemetry()
+
+    def get_assistant_telemetry(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "cloud_assistant_enabled": self._cloud_assistant_enabled,
+                "sync_enabled": self._sync_enabled,
+                "hybrid_active": bool(self._cloud_assistant_enabled and self._sync_enabled),
+                "tier_preference": self._cloud_assistant_tier,
+                "streaming_enabled": self._cloud_assistant_streaming,
+                "calls_count": self._assistant_calls,
+                "total_tokens": self._assistant_total_tokens,
+                "cached_tokens": self._assistant_cached_tokens,
+                "last_latency_ms": self._assistant_last_latency_ms,
+                "last_tier": self._assistant_last_tier,
+                "last_model": self._assistant_last_model,
+                "last_provider": self._assistant_last_provider,
+                "budget_remaining_tokens": self._assistant_budget_remaining,
+                "last_error": self._assistant_last_error,
+            }
+
+    def check_assistant_status(self, *, transport: httpx.BaseTransport | None = None) -> dict[str, Any]:
+        try:
+            resp = self._request("GET", "/v1/assistant/status", transport=transport)
+            data = resp.json()
+            if isinstance(data, dict):
+                data["ok"] = resp.status_code == 200
+                data["telemetry"] = self.get_assistant_telemetry()
+                return data
+            return {"ok": False, "enabled": False, "telemetry": self.get_assistant_telemetry()}
+        except CatalogDomainError as exc:
+            return {"ok": False, "enabled": False, "error_code": exc.code, "message": exc.message, "telemetry": self.get_assistant_telemetry()}
+
+    def query_cloud_assistant(
+        self,
+        *,
+        system_prompt: str,
+        user_text: str,
+        history: list[dict[str, str]] | None = None,
+        cached_context: str | None = None,
+        image_b64: str | None = None,
+        image_role: str = "context",
+        roi_image_b64: str | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        tier: str | None = None,
+        session_key: str | None = None,
+        max_tokens: int = 320,
+        temperature: float = 0.2,
+        transport: httpx.BaseTransport | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "system_prompt": system_prompt,
+            "messages": list(history or []),
+            "user_text": user_text,
+            "image_role": image_role,
+            "tier": tier or self._cloud_assistant_tier,
+            "enable_prompt_caching": True,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+        }
+        if cached_context:
+            body["cached_context"] = cached_context
+        if image_b64:
+            body["image_b64"] = image_b64
+            body["image_media_type"] = "image/jpeg"
+        if roi_image_b64:
+            body["roi_image_b64"] = roi_image_b64
+            body["roi_image_media_type"] = "image/jpeg"
+        if tools:
+            body["tools"] = tools
+        if session_key:
+            body["session_key"] = session_key
+
+        try:
+            resp = self._request("POST", "/v1/assistant/chat", json_body=body, transport=transport)
+            data = resp.json()
+        except CatalogDomainError as exc:
+            with self._lock:
+                self._assistant_last_error = exc.code
+            raise
+        if not isinstance(data, dict):
+            raise CatalogDomainError("ASSISTANT_BAD_RESPONSE", "Invalid JSON from /v1/assistant/chat")
+        with self._lock:
+            self._assistant_calls += 1
+            usage = data.get("usage") or {}
+            self._assistant_total_tokens += int(usage.get("total_tokens") or 0)
+            self._assistant_cached_tokens += int(data.get("cached_tokens") or 0)
+            self._assistant_last_latency_ms = int(data.get("latency_ms") or 0)
+            self._assistant_last_tier = str(data.get("tier_used") or "fast")
+            self._assistant_last_model = str(data.get("model") or "")
+            self._assistant_last_provider = str(data.get("provider") or "")
+            if data.get("budget_remaining_tokens") is not None:
+                self._assistant_budget_remaining = int(data["budget_remaining_tokens"])
+            self._assistant_last_error = None
+        return data

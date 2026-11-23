@@ -26,8 +26,14 @@ public final class FieldScanCatalogClient: NSObject, URLSessionTaskDelegate {
     private let keychainService = "com.fieldscan.tht02.ipadm4.catalog"
     private let keychainAccount = "cloud_access_token"
     private let keychainBoatGateAccount = "boat_port_auth_token"
+    private let keychainDirectBedrockAccount = "bedrock_direct_api_token"
     private var inMemoryTokenFallback: String?
     private var inMemoryBoatGateFallback: String?
+    private var inMemoryDirectBedrockFallback: String?
+    private var directBedrockKeychainChecked: Bool = false
+    private var directBedrockBudgetWindowStart: TimeInterval = 0
+    private var directBedrockBudgetTokensUsed: Int = 0
+    private let directBedrockHourlyBudget: Int = 120_000
 
     private var activeJobsByKey: [String: [String: Any]] = [:]
     private var jobsById: [String: [String: Any]] = [:]
@@ -41,6 +47,18 @@ public final class FieldScanCatalogClient: NSObject, URLSessionTaskDelegate {
     private var lastContactUTC: String?
     private var lastHealthStatus: String = "unchecked"
     private var syncLogs: [[String: Any]] = []
+
+    // Hybrid Cloud Assistant telemetry (Amazon Bedrock / Anthropic Claude over HTTPS SSE)
+    private var assistantCallsCount: Int = 0
+    private var assistantTotalTokens: Int = 0
+    private var assistantCachedTokens: Int = 0
+    private var assistantCacheCreationTokens: Int = 0
+    private var assistantLastLatencyMs: Int = 0
+    private var assistantLastTier: String = "local"
+    private var assistantLastModel: String = ""
+    private var assistantLastProvider: String = ""
+    private var assistantBudgetRemaining: Int? = nil
+    private var assistantLastError: String? = nil
 
     public init(
         store: FieldScanPackageStore,
@@ -287,6 +305,40 @@ public final class FieldScanCatalogClient: NSObject, URLSessionTaskDelegate {
             return kc
         }
         return nil
+    }
+
+    private func resolveDirectBedrockTokenUnlocked() -> String? {
+        if let mem = inMemoryDirectBedrockFallback, !mem.isEmpty {
+            return mem
+        }
+        if directBedrockKeychainChecked {
+            return nil
+        }
+        directBedrockKeychainChecked = true
+        if let kc = readSecretFromKeychain(account: keychainDirectBedrockAccount) {
+            inMemoryDirectBedrockFallback = kc
+            return kc
+        }
+        return nil
+    }
+
+    public func hasDirectBedrockToken() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return resolveDirectBedrockTokenUnlocked() != nil
+    }
+
+    /// Saves or clears the Direct Amazon Bedrock Bearer token strictly in iPadOS Keychain (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`).
+    /// Never echoed back to JS, never written to UserDefaults, never logged.
+    public func configureDirectBedrockToken(_ rawToken: String?, persistInKeychain: Bool = true) {
+        lock.lock()
+        defer { lock.unlock() }
+        let clean = rawToken?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        inMemoryDirectBedrockFallback = clean.isEmpty ? nil : clean
+        directBedrockKeychainChecked = true
+        if persistInKeychain {
+            saveSecretToKeychain(clean.isEmpty ? nil : clean, account: keychainDirectBedrockAccount)
+        }
     }
 
     public func getSyncTelemetry() -> [String: Any] {
@@ -736,5 +788,1098 @@ public final class FieldScanCatalogClient: NSObject, URLSessionTaskDelegate {
             "reused_cached": false,
             "package": installed,
         ]
+    }
+
+    // MARK: - Hybrid Cloud AI Assistant (`/v1/assistant/status`, `/v1/assistant/chat`, `/v1/assistant/chat/stream`)
+
+    public func getAssistantTelemetry() -> [String: Any] {
+        lock.lock()
+        defer { lock.unlock() }
+        let cfg = FieldScanRuntimeConfig.shared
+        let hasBedrockTok = resolveDirectBedrockTokenUnlocked() != nil
+        let directReady = (cfg.cloudAssistantTransport == "direct_bedrock" && hasBedrockTok)
+        let proxyReady = (cfg.cloudAssistantTransport == "cloud_proxy" && syncEnabledFlag)
+        return [
+            "cloud_assistant_enabled": cfg.cloudAssistantEnabled,
+            "sync_enabled": syncEnabledFlag,
+            "transport": cfg.cloudAssistantTransport,
+            "direct_bedrock_provider": cfg.directBedrockProvider,
+            "direct_bedrock_region": cfg.directBedrockRegion,
+            "direct_bedrock_fast_model": cfg.directBedrockFastModel,
+            "direct_bedrock_frontier_model": cfg.directBedrockFrontierModel,
+            "has_direct_bedrock_token": hasBedrockTok,
+            "hybrid_active": cfg.cloudAssistantEnabled && (directReady || proxyReady),
+            "tier_preference": cfg.cloudAssistantTier,
+            "streaming_enabled": cfg.cloudAssistantStreamingEnabled,
+            "local_llama_offloaded": !cfg.shouldLaunchLocalLlamaInProcess,
+            "calls_count": assistantCallsCount,
+            "total_tokens": assistantTotalTokens,
+            "cached_tokens": assistantCachedTokens,
+            "cache_creation_tokens": assistantCacheCreationTokens,
+            "last_latency_ms": assistantLastLatencyMs,
+            "last_tier": assistantLastTier,
+            "last_model": assistantLastModel,
+            "last_provider": assistantLastProvider,
+            "budget_remaining_tokens": assistantBudgetRemaining ?? NSNull(),
+            "last_error": assistantLastError ?? NSNull(),
+        ]
+    }
+
+    public func checkAssistantStatus() -> [String: Any] {
+        do {
+            try ensureAutoEnrolledIfNeeded(forceReenroll: false)
+            let res = try performDataRequest(method: "GET", relPath: "/v1/assistant/status")
+            guard res.statusCode == 200,
+                  var json = (try? JSONSerialization.jsonObject(with: res.body)) as? [String: Any] else {
+                return ["ok": false, "enabled": false, "error_code": "INVALID_RESPONSE", "telemetry": getAssistantTelemetry()]
+            }
+            json["ok"] = true
+            json["telemetry"] = getAssistantTelemetry()
+            return json
+        } catch let cerr as FieldScanCatalogError {
+            var d = cerr.toDictionary()
+            d["enabled"] = false
+            d["telemetry"] = getAssistantTelemetry()
+            return d
+        } catch {
+            return ["ok": false, "enabled": false, "error_code": "NETWORK_UNREACHABLE", "message": error.localizedDescription, "telemetry": getAssistantTelemetry()]
+        }
+    }
+
+    private func recordAssistantTelemetry(from json: [String: Any]) {
+        lock.lock()
+        assistantCallsCount += 1
+        if let usage = json["usage"] as? [String: Any] {
+            let tt = (usage["total_tokens"] as? Int) ?? (usage["total_tokens"] as? NSNumber)?.intValue ?? 0
+            assistantTotalTokens += max(0, tt)
+        }
+        let ct = (json["cached_tokens"] as? Int) ?? (json["cached_tokens"] as? NSNumber)?.intValue ?? 0
+        let cct = (json["cache_creation_tokens"] as? Int) ?? (json["cache_creation_tokens"] as? NSNumber)?.intValue ?? 0
+        assistantCachedTokens += max(0, ct)
+        assistantCacheCreationTokens += max(0, cct)
+        assistantLastLatencyMs = (json["latency_ms"] as? Int) ?? (json["latency_ms"] as? NSNumber)?.intValue ?? 0
+        assistantLastTier = (json["tier_used"] as? String) ?? "fast"
+        assistantLastModel = (json["model"] as? String) ?? ""
+        assistantLastProvider = (json["provider"] as? String) ?? ""
+        if let rem = (json["budget_remaining_tokens"] as? Int) ?? (json["budget_remaining_tokens"] as? NSNumber)?.intValue {
+            assistantBudgetRemaining = rem
+        }
+        assistantLastError = nil
+        lock.unlock()
+    }
+
+    public func queryCloudAssistant(
+        systemPrompt: String,
+        cachedContext: String?,
+        history: [[String: String]],
+        userText: String,
+        imageB64: String? = nil,
+        imageRole: String = "context",
+        roiImageB64: String? = nil,
+        tools: [[String: Any]]? = nil,
+        tier: String = "auto",
+        sessionKey: String? = nil,
+        maxTokens: Int = 320,
+        temperature: Double = 0.2
+    ) throws -> [String: Any] {
+        try ensureAutoEnrolledIfNeeded(forceReenroll: false)
+        var body: [String: Any] = [
+            "system_prompt": systemPrompt,
+            "messages": history,
+            "user_text": userText,
+            "image_role": imageRole,
+            "tier": tier,
+            "enable_prompt_caching": true,
+            "max_tokens": maxTokens,
+            "temperature": temperature,
+        ]
+        if let ctx = cachedContext, !ctx.isEmpty {
+            body["cached_context"] = ctx
+        }
+        if let img = imageB64, !img.isEmpty {
+            body["image_b64"] = img
+            body["image_media_type"] = "image/jpeg"
+        }
+        if let roi = roiImageB64, !roi.isEmpty {
+            body["roi_image_b64"] = roi
+            body["roi_image_media_type"] = "image/jpeg"
+        }
+        if let tList = tools, !tList.isEmpty {
+            body["tools"] = tList
+        }
+        if let sk = sessionKey, !sk.isEmpty {
+            body["session_key"] = sk
+        }
+
+        let res: (statusCode: Int, headers: [AnyHashable: Any], body: Data)
+        do {
+            res = try performDataRequest(method: "POST", relPath: "/v1/assistant/chat", jsonBody: body)
+        } catch let cerr as FieldScanCatalogError where cerr.code == "HTTP_UNAUTHORIZED" {
+            try ensureAutoEnrolledIfNeeded(forceReenroll: true)
+            res = try performDataRequest(method: "POST", relPath: "/v1/assistant/chat", jsonBody: body)
+        } catch let cerr as FieldScanCatalogError {
+            lock.lock()
+            assistantLastError = cerr.code
+            lock.unlock()
+            throw cerr
+        }
+
+        guard res.statusCode == 200,
+              let json = (try? JSONSerialization.jsonObject(with: res.body)) as? [String: Any] else {
+            lock.lock()
+            assistantLastError = "HTTP_\(res.statusCode)"
+            lock.unlock()
+            throw FieldScanCatalogError(code: "ASSISTANT_BAD_RESPONSE", message: "Unexpected HTTP \(res.statusCode) from /v1/assistant/chat", statusCode: res.statusCode)
+        }
+        recordAssistantTelemetry(from: json)
+        return json
+    }
+
+    private final class SSEStreamDelegate: NSObject, URLSessionDataDelegate {
+        let allowedHost: String
+        let allowedScheme: String
+        let onClause: ((String) -> Void)?
+        let onDone: (Result<[String: Any], Error>) -> Void
+
+        private var lineBuffer = ""
+        private var currentEvent = ""
+        private var clauseBuffer = ""
+        private var accumulatedText = ""
+        private var accumulatedTools: [[String: Any]] = []
+        private var finalDonePayload: [String: Any]?
+        private var streamError: Error?
+        private var statusCode: Int = 0
+        private var rawBody = Data()
+        private var isSSE = false
+        private var completed = false
+
+        init(allowedHost: String, allowedScheme: String, onClause: ((String) -> Void)?, onDone: @escaping (Result<[String: Any], Error>) -> Void) {
+            self.allowedHost = allowedHost
+            self.allowedScheme = allowedScheme
+            self.onClause = onClause
+            self.onDone = onDone
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            guard let url = request.url,
+                  url.scheme?.lowercased() == allowedScheme,
+                  url.host?.lowercased() == allowedHost else {
+                streamError = FieldScanCatalogError(code: "REDIRECT_BLOCKED", message: "Cross-origin redirect blocked on assistant stream", statusCode: 403)
+                completionHandler(nil)
+                task.cancel()
+                return
+            }
+            completionHandler(request)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+            if let http = response as? HTTPURLResponse {
+                statusCode = http.statusCode
+                let ctype = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+                isSSE = (statusCode == 200 && ctype.contains("text/event-stream"))
+            }
+            completionHandler(.allow)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            if !isSSE {
+                rawBody.append(data)
+                return
+            }
+            guard let chunk = String(data: data, encoding: .utf8), !chunk.isEmpty else { return }
+            lineBuffer.append(chunk)
+            while let nl = lineBuffer.firstIndex(of: "\n") {
+                var line = String(lineBuffer[..<nl])
+                lineBuffer.removeSubrange(...nl)
+                if line.hasSuffix("\r") { line.removeLast() }
+                processSSELine(line)
+            }
+        }
+
+        private func flushCompletedClauses(forceAll: Bool) {
+            guard let cb = onClause else { return }
+            if forceAll {
+                let rem = clauseBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
+                clauseBuffer = ""
+                if !rem.isEmpty { cb(rem) }
+                return
+            }
+            let delimiters: Set<Character> = [".", "!", "?", ";", ":"]
+            while let idx = clauseBuffer.firstIndex(where: { delimiters.contains($0) }) {
+                let nextIdx = clauseBuffer.index(after: idx)
+                let candidate = String(clauseBuffer[..<nextIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+                // Avoid splitting abbreviations or decimals like "25.0" prematurely
+                if candidate.count < 14 && clauseBuffer[idx] == "." && nextIdx < clauseBuffer.endIndex && clauseBuffer[nextIdx].isNumber {
+                    break
+                }
+                clauseBuffer.removeSubrange(..<nextIdx)
+                if !candidate.isEmpty {
+                    cb(candidate)
+                }
+            }
+        }
+
+        private func processSSELine(_ line: String) {
+            if line.isEmpty {
+                currentEvent = ""
+                return
+            }
+            if line.hasPrefix("event:") {
+                currentEvent = String(line.dropFirst(6)).trimmingCharacters(in: .whitespaces)
+                return
+            }
+            guard line.hasPrefix("data:") else { return }
+            let rawJSON = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+            guard !rawJSON.isEmpty,
+                  let data = rawJSON.data(using: .utf8),
+                  let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+                return
+            }
+            if currentEvent == "delta", let piece = obj["text"] as? String, !piece.isEmpty {
+                accumulatedText.append(piece)
+                clauseBuffer.append(piece)
+                flushCompletedClauses(forceAll: false)
+            } else if currentEvent == "tool_call", let tc = obj["tool_call"] as? [String: Any] {
+                accumulatedTools.append(tc)
+            } else if currentEvent == "done" {
+                flushCompletedClauses(forceAll: true)
+                finalDonePayload = obj
+            } else if currentEvent == "error" {
+                let code = (obj["code"] as? String) ?? "ASSISTANT_STREAM_ERROR"
+                let msg = (obj["message"] as? String) ?? "Cloud assistant stream failed"
+                streamError = FieldScanCatalogError(code: code, message: msg, statusCode: 502)
+            }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            guard !completed else { return }
+            completed = true
+            defer { session.finishTasksAndInvalidate() }
+            if let se = streamError {
+                onDone(.failure(se))
+                return
+            }
+            if let err = error {
+                onDone(.failure(FieldScanCatalogError(code: "NETWORK_UNREACHABLE", message: err.localizedDescription, statusCode: 503)))
+                return
+            }
+            if statusCode != 200 {
+                let errCode: String
+                if statusCode == 401 || statusCode == 403 { errCode = "HTTP_UNAUTHORIZED" }
+                else if statusCode == 404 || statusCode == 405 { errCode = "STREAM_NOT_SUPPORTED" }
+                else if statusCode == 429 { errCode = "HTTP_RATE_LIMITED" }
+                else { errCode = "HTTP_SERVER_ERROR" }
+                onDone(.failure(FieldScanCatalogError(code: errCode, message: "Assistant stream HTTP \(statusCode)", statusCode: statusCode)))
+                return
+            }
+            if !isSSE {
+                if let obj = (try? JSONSerialization.jsonObject(with: rawBody)) as? [String: Any] {
+                    if let txt = obj["reply_text"] as? String, !txt.isEmpty {
+                        onClause?(txt)
+                    }
+                    onDone(.success(obj))
+                } else {
+                    onDone(.failure(FieldScanCatalogError(code: "ASSISTANT_BAD_RESPONSE", message: "Malformed non-SSE response", statusCode: 502)))
+                }
+                return
+            }
+            if !lineBuffer.isEmpty {
+                processSSELine(lineBuffer)
+                lineBuffer = ""
+            }
+            flushCompletedClauses(forceAll: true)
+            if let doneObj = finalDonePayload {
+                onDone(.success(doneObj))
+            } else if !accumulatedText.isEmpty || !accumulatedTools.isEmpty {
+                onDone(.success([
+                    "reply_text": accumulatedText.trimmingCharacters(in: .whitespacesAndNewlines),
+                    "tool_calls": accumulatedTools,
+                    "tier_used": "fast",
+                ]))
+            } else {
+                onDone(.failure(FieldScanCatalogError(code: "ASSISTANT_EMPTY_STREAM", message: "Assistant SSE stream ended without content", statusCode: 502)))
+            }
+        }
+    }
+
+    /// Streams Hybrid Cloud Assistant over HTTPS SSE (`/v1/assistant/chat/stream`), emitting sentence clauses
+    /// live to `onClause` for low-latency local Option A TTS while transparently falling back to `/v1/assistant/chat`.
+    public func streamCloudAssistant(
+        systemPrompt: String,
+        cachedContext: String?,
+        history: [[String: String]],
+        userText: String,
+        imageB64: String? = nil,
+        imageRole: String = "context",
+        roiImageB64: String? = nil,
+        tools: [[String: Any]]? = nil,
+        tier: String = "auto",
+        sessionKey: String? = nil,
+        maxTokens: Int = 320,
+        temperature: Double = 0.2,
+        onClause: ((String) -> Void)? = nil
+    ) throws -> [String: Any] {
+        let rtCfg = FieldScanRuntimeConfig.shared
+        if rtCfg.cloudAssistantTransport == "direct_bedrock" {
+            return try invokeDirectAmazonBedrock(
+                systemPrompt: systemPrompt,
+                cachedContext: cachedContext,
+                history: history,
+                userText: userText,
+                imageB64: imageB64,
+                imageRole: imageRole,
+                roiImageB64: roiImageB64,
+                tools: tools,
+                tier: tier,
+                maxTokens: maxTokens,
+                temperature: temperature,
+                onClause: onClause
+            )
+        }
+        guard rtCfg.cloudAssistantStreamingEnabled else {
+            let syncRes = try queryCloudAssistant(
+                systemPrompt: systemPrompt,
+                cachedContext: cachedContext,
+                history: history,
+                userText: userText,
+                imageB64: imageB64,
+                imageRole: imageRole,
+                roiImageB64: roiImageB64,
+                tools: tools,
+                tier: tier,
+                sessionKey: sessionKey,
+                maxTokens: maxTokens,
+                temperature: temperature
+            )
+            if let txt = syncRes["reply_text"] as? String, !txt.isEmpty {
+                onClause?(txt)
+            }
+            return syncRes
+        }
+
+        try ensureAutoEnrolledIfNeeded(forceReenroll: false)
+        lock.lock()
+        let (base, expHost, expScheme, _, token, boatCookie) = try ensureSyncAllowedUnlocked()
+        httpsRequestsEmitted += 1
+        lock.unlock()
+
+        guard let url = URL(string: "\(base)/v1/assistant/chat/stream"),
+              url.scheme?.lowercased() == expScheme,
+              url.host?.lowercased() == expHost else {
+            throw FieldScanCatalogError(code: "REDIRECT_BLOCKED", message: "Invalid assistant stream origin", statusCode: 403)
+        }
+
+        var body: [String: Any] = [
+            "system_prompt": systemPrompt,
+            "messages": history,
+            "user_text": userText,
+            "image_role": imageRole,
+            "tier": tier,
+            "enable_prompt_caching": true,
+            "max_tokens": maxTokens,
+            "temperature": temperature,
+        ]
+        if let ctx = cachedContext, !ctx.isEmpty { body["cached_context"] = ctx }
+        if let img = imageB64, !img.isEmpty {
+            body["image_b64"] = img
+            body["image_media_type"] = "image/jpeg"
+        }
+        if let roi = roiImageB64, !roi.isEmpty {
+            body["roi_image_b64"] = roi
+            body["roi_image_media_type"] = "image/jpeg"
+        }
+        if let tList = tools, !tList.isEmpty { body["tools"] = tList }
+        if let sk = sessionKey, !sk.isEmpty { body["session_key"] = sk }
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 25.0
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        req.setValue("asst-\(UUID().uuidString.prefix(10).lowercased())", forHTTPHeaderField: "X-FieldScan-Correlation-Id")
+        if let tok = token { req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization") }
+        if let bc = boatCookie { req.setValue("_port_auth=\(bc)", forHTTPHeaderField: "Cookie") }
+        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+
+        let sema = DispatchSemaphore(value: 0)
+        var outcome: Result<[String: Any], Error> = .failure(FieldScanCatalogError(code: "STREAM_TIMEOUT", message: "Assistant SSE stream timed out", statusCode: 504))
+        let delegate = SSEStreamDelegate(allowedHost: expHost, allowedScheme: expScheme, onClause: onClause) { res in
+            outcome = res
+            sema.signal()
+        }
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 22.0
+        cfg.timeoutIntervalForResource = 30.0
+        cfg.httpShouldSetCookies = false
+        if let existingProtos = urlSession.configuration.protocolClasses {
+            cfg.protocolClasses = existingProtos
+        }
+        let streamSession = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
+        let task = streamSession.dataTask(with: req)
+        task.resume()
+        let waitRes = sema.wait(timeout: .now() + 25.0)
+        if waitRes == .timedOut {
+            task.cancel()
+            streamSession.invalidateAndCancel()
+            throw FieldScanCatalogError(code: "STREAM_TIMEOUT", message: "Assistant SSE stream timed out", statusCode: 504)
+        }
+
+        switch outcome {
+        case .success(let json):
+            lock.lock()
+            lastContactUTC = FieldScanSessionEngine.utcNowISO()
+            lock.unlock()
+            recordAssistantTelemetry(from: json)
+            return json
+        case .failure(let err):
+            if let cerr = err as? FieldScanCatalogError, cerr.code == "STREAM_NOT_SUPPORTED" || cerr.code == "HTTP_UNAUTHORIZED" {
+                if cerr.code == "HTTP_UNAUTHORIZED" {
+                    try ensureAutoEnrolledIfNeeded(forceReenroll: true)
+                }
+                let syncRes = try queryCloudAssistant(
+                    systemPrompt: systemPrompt,
+                    cachedContext: cachedContext,
+                    history: history,
+                    userText: userText,
+                    imageB64: imageB64,
+                    imageRole: imageRole,
+                    roiImageB64: roiImageB64,
+                    tools: tools,
+                    tier: tier,
+                    sessionKey: sessionKey,
+                    maxTokens: maxTokens,
+                    temperature: temperature
+                )
+                if let txt = syncRes["reply_text"] as? String, !txt.isEmpty {
+                    onClause?(txt)
+                }
+                return syncRes
+            }
+            lock.lock()
+            assistantLastError = (err as? FieldScanCatalogError)?.code ?? "STREAM_FAILED"
+            lock.unlock()
+            throw err
+        }
+    }
+
+    // MARK: - Direct On-Device Amazon Bedrock Client (iPad Keychain -> AWS Bedrock Converse / Mantle)
+
+    private func selectDirectBedrockModel(tier: String, userText: String, hasImage: Bool, hasRoi: Bool) -> (modelId: String, tierUsed: String) {
+        let cfg = FieldScanRuntimeConfig.shared
+        let fastModel = cfg.directBedrockFastModel
+        let frontierModel = cfg.directBedrockFrontierModel
+        guard !frontierModel.isEmpty else { return (fastModel, "fast") }
+        if tier == "fast" { return (fastModel, "fast") }
+        if tier == "frontier" { return (frontierModel, "frontier") }
+        let low = userText.lowercased()
+        let complexVisual = hasImage && low.range(
+            of: "\\b(corrosi|burn|charred|damage|broken|frayed|solder|fault|root\\s+cause|inspect\\s+closely|read\\s+the\\s+label|serial|part\\s+number|identify\\s+this)\\b",
+            options: .regularExpression
+        ) != nil
+        if hasRoi || complexVisual {
+            return (frontierModel, "frontier")
+        }
+        return (fastModel, "fast")
+    }
+
+    private func checkAndReserveDirectBedrockBudget() throws -> Int {
+        let now = ProcessInfo.processInfo.systemUptime
+        lock.lock()
+        defer { lock.unlock() }
+        if directBedrockBudgetWindowStart == 0 || (now - directBedrockBudgetWindowStart) >= 3600.0 {
+            directBedrockBudgetWindowStart = now
+            directBedrockBudgetTokensUsed = 0
+        }
+        let rem = max(0, directBedrockHourlyBudget - directBedrockBudgetTokensUsed)
+        if rem <= 0 {
+            assistantLastError = "BUDGET_EXCEEDED"
+            throw FieldScanCatalogError(code: "BUDGET_EXCEEDED", message: "Hourly on-device Bedrock token budget reached; continuing offline.", statusCode: 429, retryAfterSeconds: 60)
+        }
+        return rem
+    }
+
+    private func consumeDirectBedrockBudget(tokens: Int) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        directBedrockBudgetTokensUsed += max(0, tokens)
+        return max(0, directBedrockHourlyBudget - directBedrockBudgetTokensUsed)
+    }
+
+    private static func emitClauses(_ replyText: String, to onClause: ((String) -> Void)?) {
+        guard let cb = onClause else { return }
+        let trimmed = replyText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        var buf = ""
+        let delims: Set<Character> = [".", "!", "?", ";"]
+        let chars = Array(trimmed)
+        for i in 0..<chars.count {
+            let ch = chars[i]
+            buf.append(ch)
+            let isNumDecimal = (ch == "." && i > 0 && chars[i - 1].isNumber && (i + 1) < chars.count && chars[i + 1].isNumber)
+            if delims.contains(ch) && !isNumDecimal {
+                let piece = buf.trimmingCharacters(in: .whitespacesAndNewlines)
+                buf = ""
+                if !piece.isEmpty { cb(piece) }
+            }
+        }
+        let tail = buf.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !tail.isEmpty { cb(tail) }
+    }
+
+    private static func buildCompactVisualStub(replyText: String, imageRole: String, hasRoi: Bool) -> String {
+        let words = replyText.components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }.prefix(24)
+        let snip = words.joined(separator: " ")
+        let tag = hasRoi ? "CONTEXT+ROI" : (imageRole == "roi" ? "ROI" : "CONTEXT")
+        return "[VISUAL_\(tag): \(snip.isEmpty ? "Frame inspected" : snip)]"
+    }
+
+    private func performDirectBedrockPOST(url: URL, headers: [String: String], payload: [String: Any]) throws -> (statusCode: Int, data: Data) {
+        guard url.scheme?.lowercased() == "https",
+              let host = url.host?.lowercased(),
+              (host.hasSuffix(".amazonaws.com") || host.hasSuffix(".api.aws")) else {
+            throw FieldScanCatalogError(code: "REDIRECT_BLOCKED", message: "Direct Bedrock client allows only official AWS HTTPS endpoints.", statusCode: 403)
+        }
+        lock.lock()
+        httpsRequestsEmitted += 1
+        lock.unlock()
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 25.0
+        for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+        req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+
+        let sema = DispatchSemaphore(value: 0)
+        var outData: Data?
+        var outHTTP: HTTPURLResponse?
+        var outErr: Error?
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 24.0
+        cfg.timeoutIntervalForResource = 30.0
+        cfg.httpShouldSetCookies = false
+        if let existingProtos = urlSession.configuration.protocolClasses {
+            cfg.protocolClasses = existingProtos
+        }
+        let session = URLSession(configuration: cfg)
+        let task = session.dataTask(with: req) { data, resp, err in
+            outData = data
+            outHTTP = resp as? HTTPURLResponse
+            outErr = err
+            sema.signal()
+        }
+        task.resume()
+        let waited = sema.wait(timeout: .now() + 26.0)
+        session.finishTasksAndInvalidate()
+        if waited == .timedOut {
+            task.cancel()
+            throw FieldScanCatalogError(code: "NETWORK_UNREACHABLE", message: "Amazon Bedrock request timed out.", statusCode: 504)
+        }
+        if let err = outErr {
+            throw FieldScanCatalogError(code: "NETWORK_UNREACHABLE", message: "Amazon Bedrock unreachable (\(err.localizedDescription)).", statusCode: 503)
+        }
+        guard let http = outHTTP else {
+            throw FieldScanCatalogError(code: "NETWORK_UNREACHABLE", message: "No HTTP response from Amazon Bedrock.", statusCode: 503)
+        }
+        return (http.statusCode, outData ?? Data())
+    }
+
+    /// Direct HTTPS call from iPad to Amazon Bedrock (Converse or Mantle) using Keychain Bearer token.
+    /// Zero remote Cloud server configuration required; enforces Prompt Caching, Native Strict Tool Calling,
+    /// Ephemeral Visual Slot, Fast->Frontier Cascade, and 1-hour rolling token budget locally on iPad.
+    public func invokeDirectAmazonBedrock(
+        systemPrompt: String,
+        cachedContext: String?,
+        history: [[String: String]],
+        userText: String,
+        imageB64: String? = nil,
+        imageRole: String = "context",
+        roiImageB64: String? = nil,
+        tools: [[String: Any]]? = nil,
+        tier: String = "auto",
+        maxTokens: Int = 320,
+        temperature: Double = 0.2,
+        onClause: ((String) -> Void)? = nil
+    ) throws -> [String: Any] {
+        let cfg = FieldScanRuntimeConfig.shared
+        guard cfg.cloudAssistantEnabled else {
+            throw FieldScanCatalogError(code: "ASSISTANT_DISABLED", message: "Hybrid Cloud AI is disabled.", statusCode: 409)
+        }
+        lock.lock()
+        let tokenOpt = resolveDirectBedrockTokenUnlocked()
+        lock.unlock()
+        guard let apiKey = tokenOpt, !apiKey.isEmpty else {
+            throw FieldScanCatalogError(code: "MISSING_BEDROCK_TOKEN", message: "No Amazon Bedrock token saved in iPad Keychain.", statusCode: 401)
+        }
+        _ = try checkAndReserveDirectBedrockBudget()
+
+        let hasImage = (imageB64 != nil && !(imageB64!.isEmpty))
+        let hasRoi = (roiImageB64 != nil && !(roiImageB64!.isEmpty))
+        let (modelId, tierUsed) = selectDirectBedrockModel(tier: tier, userText: userText, hasImage: hasImage || hasRoi, hasRoi: hasRoi)
+        let region = cfg.directBedrockRegion
+        let dialect = cfg.directBedrockProvider
+        let t0 = ProcessInfo.processInfo.systemUptime
+
+        var imagesToSend: [String] = []
+        if let img = imageB64, !img.isEmpty { imagesToSend.append(img) }
+        if let roi = roiImageB64, !roi.isEmpty { imagesToSend.append(roi) }
+
+        let result: [String: Any]
+        if dialect == "bedrock_mantle" {
+            result = try invokeDirectBedrockMantle(
+                region: region,
+                modelId: modelId,
+                apiKey: apiKey,
+                systemPrompt: systemPrompt,
+                cachedContext: cachedContext,
+                history: history,
+                userText: userText,
+                imagesB64: imagesToSend,
+                tools: tools,
+                maxTokens: maxTokens,
+                temperature: temperature,
+                tierUsed: tierUsed,
+                imageRole: imageRole,
+                hasRoi: hasRoi,
+                startUptime: t0
+            )
+        } else {
+            result = try invokeDirectBedrockConverse(
+                region: region,
+                modelId: modelId,
+                apiKey: apiKey,
+                systemPrompt: systemPrompt,
+                cachedContext: cachedContext,
+                history: history,
+                userText: userText,
+                imagesB64: imagesToSend,
+                tools: tools,
+                maxTokens: maxTokens,
+                temperature: temperature,
+                tierUsed: tierUsed,
+                imageRole: imageRole,
+                hasRoi: hasRoi,
+                startUptime: t0
+            )
+        }
+
+        lock.lock()
+        lastContactUTC = FieldScanSessionEngine.utcNowISO()
+        lock.unlock()
+        recordAssistantTelemetry(from: result)
+        if let txt = result["reply_text"] as? String, !txt.isEmpty {
+            Self.emitClauses(txt, to: onClause)
+        }
+        return result
+    }
+
+    private static func isClaude5OrAdaptiveThinkingModel(_ modelId: String) -> Bool {
+        let low = modelId.lowercased()
+        return low.contains("claude-haiku-5")
+            || low.contains("claude-sonnet-5")
+            || low.contains("claude-opus-5")
+            || low.contains("claude-fable-5")
+            || low.contains("claude-opus-4-7")
+            || low.contains("claude-opus-4-8")
+    }
+
+    private static func defaultClaude5ThinkingType(_ modelId: String) -> String? {
+        let low = modelId.lowercased()
+        if low.contains("claude-haiku-5") {
+            return "disabled"
+        }
+        if low.contains("claude-sonnet-5") || low.contains("claude-opus-5") || low.contains("claude-fable-5") {
+            return "between_tools"
+        }
+        return nil
+    }
+
+    private func invokeDirectBedrockConverse(
+        region: String,
+        modelId: String,
+        apiKey: String,
+        systemPrompt: String,
+        cachedContext: String?,
+        history: [[String: String]],
+        userText: String,
+        imagesB64: [String],
+        tools: [[String: Any]]?,
+        maxTokens: Int,
+        temperature: Double,
+        tierUsed: String,
+        imageRole: String,
+        hasRoi: Bool,
+        startUptime: TimeInterval
+    ) throws -> [String: Any] {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        let encodedModel = modelId.addingPercentEncoding(withAllowedCharacters: allowed) ?? modelId
+        guard let url = URL(string: "https://bedrock-runtime.\(region).amazonaws.com/model/\(encodedModel)/converse") else {
+            throw FieldScanCatalogError(code: "INVALID_MODEL", message: "Invalid Bedrock model ID", statusCode: 400)
+        }
+
+        var messages: [[String: Any]] = []
+        for turn in history {
+            let role = turn["role"] ?? ""
+            let content = (turn["content"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if (role == "user" || role == "assistant") && !content.isEmpty {
+                messages.append(["role": role, "content": [["text": content]]])
+            }
+        }
+        var userBlocks: [[String: Any]] = []
+        for b64 in imagesB64 {
+            userBlocks.append(["image": ["format": "jpeg", "source": ["bytes": b64]]])
+        }
+        userBlocks.append(["text": userText])
+        messages.append(["role": "user", "content": userBlocks])
+
+        let isClaude5 = Self.isClaude5OrAdaptiveThinkingModel(modelId)
+
+        func buildPayload(withCache: Bool, withTools: Bool, withTemperature: Bool, thinkingType: String?) -> [String: Any] {
+            var infCfg: [String: Any] = ["maxTokens": maxTokens]
+            if withTemperature {
+                infCfg["temperature"] = temperature
+            }
+            var pl: [String: Any] = [
+                "messages": messages,
+                "inferenceConfig": infCfg,
+            ]
+            if let tType = thinkingType {
+                pl["additionalModelRequestFields"] = ["thinking": ["type": tType]]
+            }
+            var sysBlocks: [[String: Any]] = []
+            if !systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                sysBlocks.append(["text": systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)])
+            }
+            if let ctx = cachedContext?.trimmingCharacters(in: .whitespacesAndNewlines), !ctx.isEmpty {
+                sysBlocks.append(["text": ctx])
+            }
+            if !sysBlocks.isEmpty {
+                if withCache { sysBlocks.append(["cachePoint": ["type": "default"]]) }
+                pl["system"] = sysBlocks
+            }
+            if withTools, let tList = tools, !tList.isEmpty {
+                var specs: [[String: Any]] = tList.compactMap { t in
+                    guard let name = t["name"] as? String else { return nil }
+                    let desc = (t["description"] as? String) ?? "Execute action \(name)"
+                    let schema = (t["input_schema"] as? [String: Any]) ?? ["type": "object", "properties": [:]]
+                    return ["toolSpec": ["name": name, "description": desc, "inputSchema": ["json": schema]]]
+                }
+                if withCache && !specs.isEmpty { specs.append(["cachePoint": ["type": "default"]]) }
+                if !specs.isEmpty { pl["toolConfig"] = ["tools": specs] }
+            }
+            return pl
+        }
+
+        let headers = ["Authorization": "Bearer \(apiKey)", "Content-Type": "application/json"]
+        var useCache = true
+        var useTools = (tools != nil && !(tools!.isEmpty))
+        var useTemp = !isClaude5
+        var thinkingType = Self.defaultClaude5ThinkingType(modelId)
+        var (code, data) = try performDirectBedrockPOST(
+            url: url,
+            headers: headers,
+            payload: buildPayload(withCache: useCache, withTools: useTools, withTemperature: useTemp, thinkingType: thinkingType)
+        )
+        for _ in 0..<4 {
+            guard code == 400 else { break }
+            let errStr = (String(data: data, encoding: .utf8) ?? "").lowercased()
+            var changed = false
+            if useTemp && errStr.contains("temperature") {
+                useTemp = false
+                changed = true
+            } else if thinkingType == "disabled" && errStr.contains("between_tools") {
+                thinkingType = "between_tools"
+                changed = true
+            } else if thinkingType != nil && (errStr.contains("thinking") || errStr.contains("additionalmodelrequestfields")) {
+                thinkingType = nil
+                changed = true
+            } else if useCache && errStr.contains("cache") {
+                useCache = false
+                changed = true
+            } else if useTools && errStr.contains("tool") {
+                useTools = false
+                changed = true
+            }
+            if !changed { break }
+            (code, data) = try performDirectBedrockPOST(
+                url: url,
+                headers: headers,
+                payload: buildPayload(withCache: useCache, withTools: useTools, withTemperature: useTemp, thinkingType: thinkingType)
+            )
+        }
+        guard code == 200, let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            let snippet = String((String(data: data, encoding: .utf8) ?? "").prefix(220))
+            lock.lock()
+            assistantLastError = "BEDROCK_HTTP_\(code)"
+            lock.unlock()
+            throw FieldScanCatalogError(code: code == 401 || code == 403 ? "HTTP_UNAUTHORIZED" : "BEDROCK_ERROR", message: "Amazon Bedrock HTTP \(code): \(snippet)", statusCode: code)
+        }
+
+        let output = (json["output"] as? [String: Any]) ?? [:]
+        let msg = (output["message"] as? [String: Any]) ?? [:]
+        let blocks = (msg["content"] as? [[String: Any]]) ?? []
+        var textParts: [String] = []
+        var toolCalls: [[String: Any]] = []
+        for b in blocks {
+            if let t = b["text"] as? String { textParts.append(t) }
+            if let tu = b["toolUse"] as? [String: Any], let name = tu["name"] as? String {
+                toolCalls.append([
+                    "id": (tu["toolUseId"] as? String) ?? "call_\(toolCalls.count + 1)",
+                    "name": name,
+                    "arguments": (tu["input"] as? [String: Any]) ?? [:],
+                ])
+            }
+        }
+        let replyText = textParts.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        let uRaw = (json["usage"] as? [String: Any]) ?? [:]
+        let inTok = (uRaw["inputTokens"] as? Int) ?? (uRaw["inputTokens"] as? NSNumber)?.intValue ?? 0
+        let outTok = (uRaw["outputTokens"] as? Int) ?? (uRaw["outputTokens"] as? NSNumber)?.intValue ?? 0
+        let cachedTok = (uRaw["cacheReadInputTokens"] as? Int) ?? (uRaw["cacheReadInputTokens"] as? NSNumber)?.intValue ?? 0
+        let cacheCreate = (uRaw["cacheWriteInputTokens"] as? Int) ?? (uRaw["cacheWriteInputTokens"] as? NSNumber)?.intValue ?? 0
+        let totTok = (uRaw["totalTokens"] as? Int) ?? (inTok + outTok + cachedTok + cacheCreate)
+        let remBudget = consumeDirectBedrockBudget(tokens: totTok)
+        let latencyMs = max(1, Int(((ProcessInfo.processInfo.systemUptime - startUptime) * 1000.0).rounded()))
+
+        var out: [String: Any] = [
+            "reply_text": replyText,
+            "model": modelId,
+            "provider": "direct_bedrock_converse",
+            "tier_used": tierUsed,
+            "tool_calls": toolCalls,
+            "usage": [
+                "prompt_tokens": inTok,
+                "completion_tokens": outTok,
+                "total_tokens": totTok,
+                "cached_tokens": cachedTok,
+                "cache_creation_tokens": cacheCreate,
+            ],
+            "cached_tokens": cachedTok,
+            "cache_creation_tokens": cacheCreate,
+            "budget_remaining_tokens": remBudget,
+            "latency_ms": latencyMs,
+        ]
+        if !imagesB64.isEmpty {
+            out["visual_summary_stub"] = Self.buildCompactVisualStub(replyText: replyText, imageRole: imageRole, hasRoi: hasRoi)
+        }
+        return out
+    }
+
+    private func invokeDirectBedrockMantle(
+        region: String,
+        modelId: String,
+        apiKey: String,
+        systemPrompt: String,
+        cachedContext: String?,
+        history: [[String: String]],
+        userText: String,
+        imagesB64: [String],
+        tools: [[String: Any]]?,
+        maxTokens: Int,
+        temperature: Double,
+        tierUsed: String,
+        imageRole: String,
+        hasRoi: Bool,
+        startUptime: TimeInterval
+    ) throws -> [String: Any] {
+        let isAnthropic = modelId.lowercased().contains("anthropic.")
+        let urlStr = isAnthropic
+            ? "https://bedrock-mantle.\(region).api.aws/anthropic/v1/messages"
+            : "https://bedrock-mantle.\(region).api.aws/v1/chat/completions"
+        guard let url = URL(string: urlStr) else {
+            throw FieldScanCatalogError(code: "INVALID_MODEL", message: "Invalid Bedrock Mantle URL", statusCode: 400)
+        }
+
+        if isAnthropic {
+            var msgs: [[String: Any]] = []
+            for turn in history {
+                let r = turn["role"] ?? ""
+                let c = (turn["content"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if (r == "user" || r == "assistant") && !c.isEmpty {
+                    msgs.append(["role": r, "content": c])
+                }
+            }
+            var contentBlocks: [[String: Any]] = imagesB64.map { b64 in
+                ["type": "image", "source": ["type": "base64", "media_type": "image/jpeg", "data": b64]]
+            }
+            contentBlocks.append(["type": "text", "text": userText])
+            msgs.append(["role": "user", "content": contentBlocks])
+
+            let isClaude5 = Self.isClaude5OrAdaptiveThinkingModel(modelId)
+            func buildAnthropic(withCache: Bool, withTemperature: Bool, thinkingType: String?) -> [String: Any] {
+                var pl: [String: Any] = ["model": modelId, "max_tokens": maxTokens, "messages": msgs]
+                if withTemperature { pl["temperature"] = temperature }
+                if let tType = thinkingType { pl["thinking"] = ["type": tType] }
+                var sysBlocks: [[String: Any]] = []
+                if !systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    sysBlocks.append(["type": "text", "text": systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)])
+                }
+                if let ctx = cachedContext?.trimmingCharacters(in: .whitespacesAndNewlines), !ctx.isEmpty {
+                    sysBlocks.append(["type": "text", "text": ctx])
+                }
+                if !sysBlocks.isEmpty {
+                    if withCache { sysBlocks[sysBlocks.count - 1]["cache_control"] = ["type": "ephemeral"] }
+                    pl["system"] = sysBlocks
+                }
+                if let tList = tools, !tList.isEmpty {
+                    var defs: [[String: Any]] = tList.compactMap { t in
+                        guard let name = t["name"] as? String else { return nil }
+                        return ["name": name, "description": (t["description"] as? String) ?? "", "input_schema": (t["input_schema"] as? [String: Any]) ?? ["type": "object", "properties": [:]]]
+                    }
+                    if withCache && !defs.isEmpty { defs[defs.count - 1]["cache_control"] = ["type": "ephemeral"] }
+                    if !defs.isEmpty { pl["tools"] = defs }
+                }
+                return pl
+            }
+
+            let headers = ["Authorization": "Bearer \(apiKey)", "anthropic-version": "2023-06-01", "Content-Type": "application/json"]
+            var useCache = true
+            var useTemp = !isClaude5
+            var thinkingType = Self.defaultClaude5ThinkingType(modelId)
+            var (code, data) = try performDirectBedrockPOST(
+                url: url,
+                headers: headers,
+                payload: buildAnthropic(withCache: useCache, withTemperature: useTemp, thinkingType: thinkingType)
+            )
+            for _ in 0..<4 {
+                guard code == 400 else { break }
+                let errLow = (String(data: data, encoding: .utf8) ?? "").lowercased()
+                var changed = false
+                if useTemp && errLow.contains("temperature") {
+                    useTemp = false
+                    changed = true
+                } else if thinkingType == "disabled" && errLow.contains("between_tools") {
+                    thinkingType = "between_tools"
+                    changed = true
+                } else if thinkingType != nil && errLow.contains("thinking") {
+                    thinkingType = nil
+                    changed = true
+                } else if useCache && errLow.contains("cache_control") {
+                    useCache = false
+                    changed = true
+                }
+                if !changed { break }
+                (code, data) = try performDirectBedrockPOST(
+                    url: url,
+                    headers: headers,
+                    payload: buildAnthropic(withCache: useCache, withTemperature: useTemp, thinkingType: thinkingType)
+                )
+            }
+            guard code == 200, let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+                let snippet = String((String(data: data, encoding: .utf8) ?? "").prefix(220))
+                throw FieldScanCatalogError(code: code == 401 || code == 403 ? "HTTP_UNAUTHORIZED" : "BEDROCK_ERROR", message: "Bedrock Mantle Anthropic HTTP \(code): \(snippet)", statusCode: code)
+            }
+            let blocks = (json["content"] as? [[String: Any]]) ?? []
+            let replyText = blocks.compactMap { ($0["type"] as? String) == "text" ? ($0["text"] as? String) : nil }.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            var toolCalls: [[String: Any]] = []
+            for b in blocks where (b["type"] as? String) == "tool_use" {
+                if let name = b["name"] as? String {
+                    toolCalls.append(["id": (b["id"] as? String) ?? "call_\(toolCalls.count + 1)", "name": name, "arguments": (b["input"] as? [String: Any]) ?? [:]])
+                }
+            }
+            let uRaw = (json["usage"] as? [String: Any]) ?? [:]
+            let inTok = (uRaw["input_tokens"] as? Int) ?? 0
+            let outTok = (uRaw["output_tokens"] as? Int) ?? 0
+            let cRead = (uRaw["cache_read_input_tokens"] as? Int) ?? 0
+            let cWrite = (uRaw["cache_creation_input_tokens"] as? Int) ?? 0
+            let totTok = inTok + outTok + cRead + cWrite
+            let remBudget = consumeDirectBedrockBudget(tokens: totTok)
+            let latencyMs = max(1, Int(((ProcessInfo.processInfo.systemUptime - startUptime) * 1000.0).rounded()))
+            var out: [String: Any] = [
+                "reply_text": replyText,
+                "model": (json["model"] as? String) ?? modelId,
+                "provider": "direct_bedrock_mantle_anthropic",
+                "tier_used": tierUsed,
+                "tool_calls": toolCalls,
+                "usage": ["prompt_tokens": inTok, "completion_tokens": outTok, "total_tokens": totTok, "cached_tokens": cRead, "cache_creation_tokens": cWrite],
+                "cached_tokens": cRead,
+                "cache_creation_tokens": cWrite,
+                "budget_remaining_tokens": remBudget,
+                "latency_ms": latencyMs,
+            ]
+            if !imagesB64.isEmpty {
+                out["visual_summary_stub"] = Self.buildCompactVisualStub(replyText: replyText, imageRole: imageRole, hasRoi: hasRoi)
+            }
+            return out
+        }
+
+        // OpenAI-compatible Bedrock Mantle models (e.g. Kimi K2.5, Mistral, Qwen)
+        var fullSys = systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let ctx = cachedContext?.trimmingCharacters(in: .whitespacesAndNewlines), !ctx.isEmpty {
+            fullSys = (fullSys + "\n\n" + ctx).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        var msgs: [[String: Any]] = []
+        if !fullSys.isEmpty { msgs.append(["role": "system", "content": fullSys]) }
+        for turn in history {
+            let r = turn["role"] ?? ""
+            let c = (turn["content"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if (r == "user" || r == "assistant") && !c.isEmpty { msgs.append(["role": r, "content": c]) }
+        }
+        if imagesB64.isEmpty {
+            msgs.append(["role": "user", "content": userText])
+        } else {
+            var uBlocks: [[String: Any]] = [["type": "text", "text": userText]]
+            for b64 in imagesB64 { uBlocks.append(["type": "image_url", "image_url": ["url": "data:image/jpeg;base64,\(b64)"]]) }
+            msgs.append(["role": "user", "content": uBlocks])
+        }
+        var pl: [String: Any] = ["model": modelId, "messages": msgs, "temperature": temperature, "max_tokens": maxTokens]
+        if let tList = tools, !tList.isEmpty {
+            pl["tools"] = tList.compactMap { t -> [String: Any]? in
+                guard let name = t["name"] as? String else { return nil }
+                return ["type": "function", "function": ["name": name, "description": (t["description"] as? String) ?? "", "parameters": (t["input_schema"] as? [String: Any]) ?? ["type": "object", "properties": [:]]]]
+            }
+            pl["tool_choice"] = "auto"
+        }
+        let headers = ["Authorization": "Bearer \(apiKey)", "Content-Type": "application/json"]
+        let (code, data) = try performDirectBedrockPOST(url: url, headers: headers, payload: pl)
+        guard code == 200,
+              let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let choices = json["choices"] as? [[String: Any]],
+              let msg = choices.first?["message"] as? [String: Any] else {
+            let snippet = String((String(data: data, encoding: .utf8) ?? "").prefix(220))
+            throw FieldScanCatalogError(code: code == 401 || code == 403 ? "HTTP_UNAUTHORIZED" : "BEDROCK_ERROR", message: "Bedrock Mantle HTTP \(code): \(snippet)", statusCode: code)
+        }
+        let replyText = ((msg["content"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        var toolCalls: [[String: Any]] = []
+        for rawTc in (msg["tool_calls"] as? [[String: Any]]) ?? [] {
+            let fn = (rawTc["function"] as? [String: Any]) ?? [:]
+            guard let name = fn["name"] as? String, !name.isEmpty else { continue }
+            var argsObj: [String: Any] = [:]
+            if let aStr = fn["arguments"] as? String, let aData = aStr.data(using: .utf8),
+               let dec = (try? JSONSerialization.jsonObject(with: aData)) as? [String: Any] {
+                argsObj = dec
+            } else if let aDict = fn["arguments"] as? [String: Any] {
+                argsObj = aDict
+            }
+            toolCalls.append(["id": (rawTc["id"] as? String) ?? "call_\(toolCalls.count + 1)", "name": name, "arguments": argsObj])
+        }
+        let uRaw = (json["usage"] as? [String: Any]) ?? [:]
+        let inTok = (uRaw["prompt_tokens"] as? Int) ?? 0
+        let outTok = (uRaw["completion_tokens"] as? Int) ?? 0
+        let totTok = (uRaw["total_tokens"] as? Int) ?? (inTok + outTok)
+        let remBudget = consumeDirectBedrockBudget(tokens: totTok)
+        let latencyMs = max(1, Int(((ProcessInfo.processInfo.systemUptime - startUptime) * 1000.0).rounded()))
+        var out: [String: Any] = [
+            "reply_text": replyText,
+            "model": (json["model"] as? String) ?? modelId,
+            "provider": "direct_bedrock_mantle",
+            "tier_used": tierUsed,
+            "tool_calls": toolCalls,
+            "usage": ["prompt_tokens": inTok, "completion_tokens": outTok, "total_tokens": totTok],
+            "cached_tokens": 0,
+            "cache_creation_tokens": 0,
+            "budget_remaining_tokens": remBudget,
+            "latency_ms": latencyMs,
+        ]
+        if !imagesB64.isEmpty {
+            out["visual_summary_stub"] = Self.buildCompactVisualStub(replyText: replyText, imageRole: imageRole, hasRoi: hasRoi)
+        }
+        return out
     }
 }

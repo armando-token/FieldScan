@@ -2004,6 +2004,38 @@ async def api_export_cad_format(fmt: str, payload: dict[str, Any] | None = None)
     }
 
 
+@app.get("/api/assistant/status")
+async def api_assistant_status(probe_remote: bool = False) -> dict[str, Any]:
+    local_tel = _CATALOG_CLIENT.get_assistant_telemetry()
+    out: dict[str, Any] = {
+        "ok": True,
+        "telemetry": local_tel,
+        "voice_strategy": "option_a_local_zero_token",
+    }
+    if probe_remote and local_tel.get("sync_enabled"):
+        out["remote"] = await asyncio.to_thread(_CATALOG_CLIENT.check_assistant_status)
+    return out
+
+
+@app.post("/api/assistant/config")
+async def api_assistant_config(payload: dict[str, Any]) -> dict[str, Any]:
+    enabled = payload.get("enabled")
+    tier = payload.get("tier")
+    streaming = payload.get("streaming")
+    if enabled is True and payload.get("auto_enable_sync", True):
+        _CATALOG_CLIENT.set_sync_enabled(True)
+    tel = _CATALOG_CLIENT.configure_assistant(
+        enabled=bool(enabled) if enabled is not None else None,
+        tier=str(tier) if tier is not None else None,
+        streaming=bool(streaming) if streaming is not None else None,
+    )
+    return {
+        "ok": True,
+        "telemetry": tel,
+        "voice_strategy": "option_a_local_zero_token",
+    }
+
+
 @app.get("/api/catalog/status")
 async def api_catalog_status() -> dict[str, Any]:
     selected = await asyncio.to_thread(_CATALOG_STORE.get_selected_context)

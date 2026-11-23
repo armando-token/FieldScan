@@ -785,6 +785,52 @@ func runSwiftContractSuite() throws {
     let (stuckEcho, _) = engine.isTTSEchoOrDuplicate(utterance: "Did you see the sensor")
     check(stuckEcho == false, "Swift auto-recovers audioState from speaking after estimated duration expires so LIVE mode never hangs silent")
 
+    // =========================================================================
+    // 12d. Hybrid Edge+Cloud AI Contracts (Dynamic Tool Loadout <= 12, Strict Validator, Cached Datasheet, Visual Gate & GPU Offload)
+    // =========================================================================
+    let dynTools = regShared.buildDynamicToolLoadout(query: "Inspect the rear wiring and open page 4", descriptor: nil, maxTools: 12)
+    check(dynTools.count >= 4 && dynTools.count <= 12, "Swift Dynamic Tool Loadout stays bounded to <= 12 tools")
+    let dynNames = Set(dynTools.compactMap { $0["name"] as? String })
+    check(dynNames.contains("camera__capture_roi") && dynNames.contains("manual__open_page"), "Swift Dynamic Tool Loadout exposes camera__capture_roi and manual__open_page")
+    check(!dynNames.contains(where: { $0.contains(".") }), "Swift Dynamic Tool Loadout uses Bedrock/Anthropic-safe tool names without dots")
+
+    let valStruct = regShared.validateStructuredToolCalls(
+        [
+            ["id": "tc1", "name": "manual__open_page", "arguments": ["page": 99]],
+            ["id": "tc2", "name": "twin__show_dip", "arguments": ["slave_id": 500]],
+            ["id": "tc3", "name": "camera__capture_roi", "arguments": ["focus": "dip_pcb"]],
+            ["id": "tc4", "name": "modbus__write_register", "arguments": ["addr": 5]],
+        ],
+        descriptor: nil
+    )
+    check(valStruct.requestedRoiCapture && valStruct.roiFocus == "dip_pcb", "Swift structured tool validator extracts camera.capture_roi escalation cleanly")
+    check(valStruct.actions.count == 2, "Swift structured tool validator blocks unregistered/write tools")
+    let clampedPg = (valStruct.actions.first?["params"] as? [String: Any])?["page"] as? Int
+    let clampedSid = (valStruct.actions.last?["params"] as? [String: Any])?["slave_id"] as? Int
+    let visPreviewOnly = (valStruct.actions.last?["params"] as? [String: Any])?["visual_preview_only"] as? Bool
+    check(clampedPg == 9 && clampedSid == 247 && visPreviewOnly == true, "Swift structured tool validator clamps page/slave_id and preserves read-only visual preview isolation")
+
+    let cachedDs = FieldScanCopilotRegistry.buildCachedDatasheetContext(descriptor: nil)
+    check(cachedDs.count >= 1500 && cachedDs.contains("Read-Only FC03"), "Swift builds deterministic static datasheet context for Prompt Caching")
+
+    let rtCfg = FieldScanRuntimeConfig.shared
+    let origAssist = rtCfg.cloudAssistantEnabled
+    let origSync = rtCfg.cloudCatalogSyncEnabled
+    let origTransport = rtCfg.cloudAssistantTransport
+    rtCfg.cloudAssistantEnabled = true
+    rtCfg.cloudCatalogSyncEnabled = false
+    rtCfg.cloudAssistantTransport = "direct_bedrock"
+    check(rtCfg.shouldLaunchLocalLlamaInProcess == false, "Swift offloads in-process llama.cpp in Direct Bedrock mode even with Cloud Catalog Sync OFF")
+    let directClient = FieldScanCatalogClient(store: pkgStore, syncEnabled: false)
+    directClient.configureDirectBedrockToken("ephemeral-test-token", persistInKeychain: false)
+    check(directClient.hasDirectBedrockToken(), "Swift Direct Bedrock client holds Keychain/in-memory token without leaking it")
+    let directTel = directClient.getAssistantTelemetry()
+    check((directTel["has_direct_bedrock_token"] as? Bool) == true && (directTel["transport"] as? String) == "direct_bedrock", "Swift assistant telemetry reports Direct Bedrock readiness cleanly")
+    directClient.configureDirectBedrockToken(nil, persistInKeychain: false)
+    rtCfg.cloudAssistantEnabled = origAssist
+    rtCfg.cloudCatalogSyncEnabled = origSync
+    rtCfg.cloudAssistantTransport = origTransport
+
     let summary: [String: Any] = [
         "swift_contract_suite": "PASS",
         "contract_version": FieldScanSessionEngine.contractVersion,
@@ -793,6 +839,7 @@ func runSwiftContractSuite() throws {
         "cloud_catalog_swift_parity": "PASS",
         "ap_first_swift_parity": "PASS",
         "copilot_unification_swift_parity": "PASS",
+        "hybrid_ai_swift_parity": "PASS",
         "copilot_registered_actions": regActions.count,
         "copilot_registered_screens": regScreens.count,
         "golden_mbap_vectors_passed": mbapPassed,

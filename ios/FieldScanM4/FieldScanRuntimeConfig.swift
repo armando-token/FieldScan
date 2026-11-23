@@ -76,6 +76,14 @@ public final class FieldScanRuntimeConfig {
     private let kPinnedTLSFingerprint = "fieldscan.tls.pinned_sha256"
     private let kCloudCatalogBaseURL = "fieldscan.cloud.base_url"
     private let kCloudCatalogSyncEnabled = "fieldscan.cloud.sync_enabled"
+    private let kCloudAssistantEnabled = "fieldscan.cloud.assistant_enabled"
+    private let kCloudAssistantTier = "fieldscan.cloud.assistant_tier"
+    private let kCloudAssistantStreaming = "fieldscan.cloud.assistant_streaming"
+    private let kCloudAssistantTransport = "fieldscan.cloud.assistant_transport"
+    private let kDirectBedrockProvider = "fieldscan.bedrock.direct_provider"
+    private let kDirectBedrockRegion = "fieldscan.bedrock.direct_region"
+    private let kDirectBedrockFastModel = "fieldscan.bedrock.direct_fast_model"
+    private let kDirectBedrockFrontierModel = "fieldscan.bedrock.direct_frontier_model"
 
     public let bundleIdentifier = "com.fieldscan.tht02.ipadm4"
     public let localBackendURL = URL(string: "http://127.0.0.1:8088")!
@@ -147,6 +155,103 @@ public final class FieldScanRuntimeConfig {
     public var cloudCatalogSyncEnabled: Bool {
         get { defaults.bool(forKey: kCloudCatalogSyncEnabled) }
         set { defaults.set(newValue, forKey: kCloudCatalogSyncEnabled) }
+    }
+
+    /// Opt-in Hybrid Cloud AI assistant (Amazon Bedrock / Anthropic Claude over HTTPS SSE; Option A local voice on iPad).
+    /// Defaults to `false` on fresh install so cold startup remains 100% air-gapped (`M4-BASE-01`).
+    public var cloudAssistantEnabled: Bool {
+        get { defaults.bool(forKey: kCloudAssistantEnabled) }
+        set { defaults.set(newValue, forKey: kCloudAssistantEnabled) }
+    }
+
+    /// Cascade tier preference (`auto` | `fast` | `frontier`). Defaults to `auto` (Fast ~85%, Frontier ~15% on visual ROI/faults).
+    public var cloudAssistantTier: String {
+        get {
+            let raw = (defaults.string(forKey: kCloudAssistantTier) ?? "auto").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return (raw == "fast" || raw == "frontier") ? raw : "auto"
+        }
+        set {
+            let clean = newValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            defaults.set((clean == "fast" || clean == "frontier") ? clean : "auto", forKey: kCloudAssistantTier)
+        }
+    }
+
+    /// Enables incremental clause-by-clause SSE streaming for sub-second local Option A TTS start.
+    public var cloudAssistantStreamingEnabled: Bool {
+        get {
+            if defaults.object(forKey: kCloudAssistantStreaming) == nil { return true }
+            return defaults.bool(forKey: kCloudAssistantStreaming)
+        }
+        set { defaults.set(newValue, forKey: kCloudAssistantStreaming) }
+    }
+
+    /// Transport mode for Hybrid Cloud AI: `"direct_bedrock"` (iPad Keychain -> Amazon Bedrock directly for testing)
+    /// or `"cloud_proxy"` (via FieldScan Cloud FastAPI proxy for production fleets).
+    public var cloudAssistantTransport: String {
+        get {
+            let raw = (defaults.string(forKey: kCloudAssistantTransport) ?? "direct_bedrock").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return raw == "cloud_proxy" ? "cloud_proxy" : "direct_bedrock"
+        }
+        set {
+            let clean = newValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            defaults.set(clean == "cloud_proxy" ? "cloud_proxy" : "direct_bedrock", forKey: kCloudAssistantTransport)
+        }
+    }
+
+    /// Direct Bedrock API dialect: `"bedrock"` (Converse API) or `"bedrock_mantle"` (Mantle Anthropic/OpenAI SSE).
+    public var directBedrockProvider: String {
+        get {
+            let raw = (defaults.string(forKey: kDirectBedrockProvider) ?? "bedrock").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return raw == "bedrock_mantle" ? "bedrock_mantle" : "bedrock"
+        }
+        set {
+            let clean = newValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            defaults.set(clean == "bedrock_mantle" ? "bedrock_mantle" : "bedrock", forKey: kDirectBedrockProvider)
+        }
+    }
+
+    /// AWS region for Direct Bedrock mode (validated lowercase AWS region, e.g. `us-east-1`).
+    public var directBedrockRegion: String {
+        get {
+            let raw = (defaults.string(forKey: kDirectBedrockRegion) ?? "us-east-1").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return raw.range(of: "^[a-z]{2}(?:-[a-z]+)+-\\d+$", options: .regularExpression) != nil ? raw : "us-east-1"
+        }
+        set {
+            let clean = newValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if clean.range(of: "^[a-z]{2}(?:-[a-z]+)+-\\d+$", options: .regularExpression) != nil {
+                defaults.set(clean, forKey: kDirectBedrockRegion)
+            }
+        }
+    }
+
+    /// Fast tier model on Amazon Bedrock (~85% of Cloud turns). Default: Anthropic Claude Haiku 5.5 on Bedrock.
+    public var directBedrockFastModel: String {
+        get {
+            let raw = (defaults.string(forKey: kDirectBedrockFastModel) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return raw.isEmpty ? "us.anthropic.claude-haiku-5-5" : raw
+        }
+        set {
+            defaults.set(newValue.trimmingCharacters(in: .whitespacesAndNewlines), forKey: kDirectBedrockFastModel)
+        }
+    }
+
+    /// Optional Frontier escalation model on Amazon Bedrock (~15% complex visual ROI turns; same Bedrock token).
+    public var directBedrockFrontierModel: String {
+        get {
+            return (defaults.string(forKey: kDirectBedrockFrontierModel) ?? "us.anthropic.claude-sonnet-5-5")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        set {
+            defaults.set(newValue.trimmingCharacters(in: .whitespacesAndNewlines), forKey: kDirectBedrockFrontierModel)
+        }
+    }
+
+    /// Unloads in-process `llama.cpp` when Hybrid Cloud AI is active to free ~3.8 GB RAM and 100% of the M4 9-core Metal GPU for Three.js 60 FPS.
+    public var shouldLaunchLocalLlamaInProcess: Bool {
+        if cloudAssistantEnabled && (cloudCatalogSyncEnabled || cloudAssistantTransport == "direct_bedrock") {
+            return false
+        }
+        return true
     }
 
     public var usbTetherHTTPSURL: URL {

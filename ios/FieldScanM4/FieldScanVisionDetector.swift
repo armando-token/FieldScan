@@ -61,6 +61,8 @@ public final class FieldScanVisionDetector {
     private var lastCloudFrameDHash: UInt64 = 0
     private var hasSentCloudFrame: Bool = false
     private var lastCloudFrameUptime: TimeInterval = 0
+    private var lastCloudFrameHandDetected: Bool = false
+    private var lastCloudFrameSensorDetected: Bool = false
 
     public init() {}
 
@@ -71,6 +73,9 @@ public final class FieldScanVisionDetector {
         holdFrames = 0
         hasSentCloudFrame = false
         lastCloudFrameDHash = 0
+        lastCloudFrameUptime = 0
+        lastCloudFrameHandDetected = false
+        lastCloudFrameSensorDetected = false
         lock.unlock()
     }
 
@@ -1172,6 +1177,7 @@ public final class FieldScanVisionDetector {
         let dhash = Self.computeDHash64(cgImage)
         let dhashHex = String(format: "%016llx", dhash)
         let handOccluded = (visionTel["hand_detected"] as? Bool) ?? false
+        let sensorDetectedNow = (visionTel["detected"] as? Bool) ?? false
         let sharpness = (visionTel["sharpness_score"] as? Double) ?? 30.0
         let anomalyDetected = (visionTel["anomaly_detected"] as? Bool) ?? false
         let now = ProcessInfo.processInfo.systemUptime
@@ -1180,10 +1186,12 @@ public final class FieldScanVisionDetector {
         let prevSent = hasSentCloudFrame
         let prevHash = lastCloudFrameDHash
         let prevUptime = lastCloudFrameUptime
+        let prevHand = lastCloudFrameHandDetected
+        let prevSensor = lastCloudFrameSensorDetected
         lock.unlock()
 
         let hamming = prevSent ? Self.hammingDistance(dhash, prevHash) : 64
-        let sceneChanged = !prevSent || hamming >= 10
+        let sceneChanged = !prevSent || hamming >= 10 || (handOccluded != prevHand) || (sensorDetectedNow != prevSensor)
 
         let visualTrigger = norm.range(
             of: "\\b(see|look|camera|frame|photo|image|this|here|under|carpet|floor|desk|color|what\\s+is|identify|label|sticker|barcode|serial|wire|wiring|cable|burn|corros|damage|broken|fault|frayed|solder|pcb|dip|dap|tip|pin|pins|beam|beams|switch|switches|open|stain|patch|inspect|wrong\\s+with|hand|hands|finger|fingers|holding|pointing|front|up|down|position|positions|showing|check|verify)\\b",
@@ -1193,12 +1201,24 @@ public final class FieldScanVisionDetector {
             of: "\\b(label|sticker|barcode|serial|part\\s+number|dip|dap|tip|switch|switches|pin|pins|beam|beams|up|down|solder|corros|burn|frayed|damage|broken|fault|crack|stain|close|zoom|read\\s+it|identify\\s+this|inspect\\s+closely)\\b",
             options: .regularExpression
         ) != nil
+        let ocrCue = norm.range(
+            of: "\\b(label|serial|model|part\\s+number|read|barcode|sticker|print|text|number)\\b",
+            options: .regularExpression
+        ) != nil
+
+        // Steady-scene dHash64 deduplication: skip resending an identical 512px frame within 18s when no ROI or scene shift occurred
+        let isSteadyDuplicate = !forceContext && !forceRoi && !roiTrigger && !anomalyDetected
+            && prevSent && hamming < 7 && (handOccluded == prevHand) && (sensorDetectedNow == prevSensor)
+            && (now - prevUptime) < 18.0
 
         let attachContext: Bool
         let reason: String
         if forceContext || forceRoi {
             attachContext = true
             reason = forceRoi ? "forced_roi_followup" : "forced_visual"
+        } else if isSteadyDuplicate {
+            attachContext = false
+            reason = "steady_scene_dedup_dhash_\(hamming)"
         } else if visualTrigger || anomalyDetected {
             attachContext = true
             reason = anomalyDetected ? "local_anomaly_trigger" : "visual_deictic_query"
@@ -1225,15 +1245,15 @@ public final class FieldScanVisionDetector {
 
         let ctxB64 = Self.encodeCGImageToJpegB64(cgImage, maxDim: 512.0, quality: 0.84)
         let roiB64 = roiTrigger ? extractRoiJpegBase64(from: data, visionTel: visionTel, maxDim: 768.0) : nil
-        // Run $0 local Apple Vision ANE OCR whenever visual inspection/label reading occurs
-        let ocrText = (roiTrigger || norm.range(of: "\\b(label|serial|model|part|read|identify|text|sticker|sensor)\\b", options: .regularExpression) != nil)
-            ? recognizeVisibleTextOnANE(jpegData: data)
-            : nil
+        // Targeted ANE OCR ($0 tokens): execute only on explicit text/label/serial/barcode queries to save ANE heat
+        let ocrText = ocrCue ? recognizeVisibleTextOnANE(jpegData: data) : nil
 
         lock.lock()
         hasSentCloudFrame = true
         lastCloudFrameDHash = dhash
         lastCloudFrameUptime = now
+        lastCloudFrameHandDetected = handOccluded
+        lastCloudFrameSensorDetected = sensorDetectedNow
         lock.unlock()
 
         return VisualGateDecision(

@@ -1278,8 +1278,9 @@ public final class FieldScanCatalogClient: NSObject, URLSessionTaskDelegate {
         if tier == "fast" { return (fastModel, "fast") }
         if tier == "frontier" { return (frontierModel, "frontier") }
         let low = userText.lowercased()
+        // Tighter Frontier gate: escalate to Sonnet 5.5 ONLY on explicit ROI capture or physical defect/close-read inspection
         let complexVisual = hasImage && low.range(
-            of: "\\b(corrosi|burn|charred|damage|broken|frayed|solder|fault|root\\s+cause|inspect\\s+closely|read\\s+the\\s+label|serial|part\\s+number|identify\\s+this)\\b",
+            of: "\\b(corrosi\\w*|burn\\w*|charred|melted|damage\\w*|broken|frayed|short\\s*circuit|solder|crack\\w*|inspect\\s+closely|read\\s+(the\\s+)?label|serial(\\s+number)?|part\\s+number)\\b",
             options: .regularExpression
         ) != nil
         if hasRoi || complexVisual {

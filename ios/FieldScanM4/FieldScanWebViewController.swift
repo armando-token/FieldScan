@@ -63,9 +63,14 @@ public final class FieldScanWebViewController: UIViewController, WKUIDelegate, W
         userContentController.add(self, name: "fieldscanNative")
 
         let mem = FieldScanRuntimeConfig.shared.sampleMemoryTelemetry()
+        let isPhone = (UIDevice.current.userInterfaceIdiom == .phone)
+        let deviceModelLabel = isPhone
+            ? String(format: "iPhone (%.0f GB Unified Memory)", mem.physicalMemoryGB.rounded())
+            : String(format: "iPad Air M4 (%.0f GB Unified Memory)", mem.physicalMemoryGB.rounded())
         let bootstrapJS = """
         window.FIELDSCAN_IOS_NATIVE = true;
-        window.FIELDSCAN_DEVICE_MODEL = "iPad Air M4 (12 GB Unified Memory)";
+        window.FIELDSCAN_IS_IPHONE = \(isPhone ? "true" : "false");
+        window.FIELDSCAN_DEVICE_MODEL = "\(deviceModelLabel)";
         window.FIELDSCAN_PHYSICAL_MEMORY_GB = \(String(format: "%.2f", mem.physicalMemoryGB));
         window.FIELDSCAN_AVAILABLE_MEMORY_GB = \(String(format: "%.2f", mem.availableMemoryGB));
         window.fieldscanNativeBridge = {
@@ -136,12 +141,15 @@ public final class FieldScanWebViewController: UIViewController, WKUIDelegate, W
             }
         };
         (function markNativeShell() {
+            var isPhone = \(isPhone ? "true" : "false");
             if (document.documentElement) {
                 document.documentElement.classList.add("ipad-native-shell");
+                if (isPhone) { document.documentElement.classList.add("iphone-native-shell"); }
             }
             document.addEventListener("DOMContentLoaded", function() {
                 if (document.documentElement) {
                     document.documentElement.classList.add("ipad-native-shell");
+                    if (isPhone) { document.documentElement.classList.add("iphone-native-shell"); }
                 }
             });
         })();
@@ -236,7 +244,8 @@ public final class FieldScanWebViewController: UIViewController, WKUIDelegate, W
         case .customEndpoint:
             shortMode = "Custom"
         }
-        let label = "M4 · \(shortMode) ▾"
+        let prefix = (UIDevice.current.userInterfaceIdiom == .phone) ? "FS" : "M4"
+        let label = "\(prefix) · \(shortMode) ▾"
         pillButton.configuration?.title = label
         pillButton.setTitle(label, for: .normal)
     }
@@ -276,7 +285,9 @@ public final class FieldScanWebViewController: UIViewController, WKUIDelegate, W
 
         let subtitleLabel = UILabel()
         subtitleLabel.translatesAutoresizingMaskIntoConstraints = false
-        subtitleLabel.text = "INDUSTRIAL DIGITAL TWIN · IPAD AIR M4"
+        subtitleLabel.text = (UIDevice.current.userInterfaceIdiom == .phone)
+            ? "INDUSTRIAL DIGITAL TWIN · IPHONE"
+            : "INDUSTRIAL DIGITAL TWIN · IPAD AIR M4"
         subtitleLabel.font = UIFont.monospacedSystemFont(ofSize: 10, weight: .bold)
         subtitleLabel.textColor = UIColor(red: 0.43, green: 0.43, blue: 0.45, alpha: 1.0)
 
@@ -421,10 +432,12 @@ public final class FieldScanWebViewController: UIViewController, WKUIDelegate, W
                 self?.setBootProgressTarget(48, status: "Preparing local AI & voice engines...")
             }
 
-            // Free 100% of the M4 9-core Metal GPU & ~3.8 GB RAM when Hybrid Cloud AI is enabled (`shouldLaunchLocalLlamaInProcess == false`)
+            // Free 100% of the Metal GPU & ~3.8 GB RAM on iPhone (< 8.5 GB) or when Hybrid Cloud AI is enabled
             LlamaServerBridge.shared.startEmbeddedServersIfAvailable(
                 enableExperimentalInProcessLlama: FieldScanRuntimeConfig.shared.shouldLaunchLocalLlamaInProcess
             )
+            // Warm up offline neural Kokoro-82M CoreML TTS asynchronously on Apple Neural Engine (zero boot blocking)
+            FieldScanKokoroEngine.shared.warmUpInBackground()
             DispatchQueue.main.async {
                 self?.setBootProgressTarget(58, status: "Loading FieldScan HMI & optical canvas...")
                 self?.bootFieldScanEndpoint()

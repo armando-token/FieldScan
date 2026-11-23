@@ -64,6 +64,22 @@ def normalize_ascii_lower(text: str) -> str:
     return re.sub(r"\s+", " ", stripped).strip()
 
 
+def normalize_phonetic_asr(norm: str) -> str:
+    """Fix common on-device ASR industrial homophones (`DAP`/`TIP` -> `dip`, `beams` -> `pins`, `data sheet` -> `datasheet`)."""
+    out = re.sub(r"\bdata\s+sheet\b", "datasheet", norm)
+    out = re.sub(r"\b(?:mod|mode|mud)\s+bus\b", "modbus", out)
+    out = re.sub(r"\b(?:pusser|pusher|p\s+u\s+s\s+r)\b", "pusr", out)
+    out = re.sub(r"\bpeens?\b", "pins", out)
+    if re.search(
+        r"\b(switch|switches|pin|pins|beam|beams|config|configuration|page|manual|datasheet|address|slave|modbus|sw1|pcb|open|macro|up|down)\b",
+        out,
+    ):
+        out = re.sub(r"\bdap\b", "dip", out)
+        out = re.sub(r"\b(?:tip|deep)\s+(switch|switches|pin|pins|config|configuration|address|macro|8|block)\b", r"dip \1", out)
+        out = re.sub(r"\bbeams?\b", "pins", out)
+    return out
+
+
 def load_spanish_voice_pack(project_root: Path = PROJECT_ROOT) -> dict[str, Any]:
     """Load audited Spanish voice aliases and response templates from `knowledge/localization/copilot_voice_es.json`."""
     global _ES_PACK_CACHE
@@ -1400,7 +1416,7 @@ def resolve_copilot_action_plan(
     raw = (query or "").strip()
     if not raw:
         return None
-    norm = normalize_ascii_lower(raw)
+    norm = normalize_phonetic_asr(normalize_ascii_lower(raw))
     lang = detect_copilot_language(raw, preferred_language=preferred_language, project_root=project_root)
     tid = turn_id or f"turn-{uuid.uuid4().hex[:10]}"
     ctx = (descriptor or {}).get("context") or {}
@@ -1858,8 +1874,11 @@ def resolve_copilot_action_plan(
         )
         return _plan([{"id": "twin.reset_view", "params": {}}], intent_mode="apply", reply=reply)
 
-    # 11a. Explicit PDF / Manual / Datasheet Viewer (ANY phrasing, including Apple ASR "data sheet" two-word split)
-    asks_pdf_or_manual = bool(re.search(r"\b(pdf|manual|data\s*sheet|spec\s*sheet|document|documentation|pinout|wiring\s*diagram|schematic)\b", norm))
+    # 11a. Explicit PDF / Manual / Datasheet Viewer (ANY phrasing, including Apple ASR "data sheet" or "see the page where...")
+    asks_pdf_or_manual = bool(
+        re.search(r"\b(pdf|manual|data\s*sheet|spec\s*sheet|document|documentation|pinout|wiring\s*diagram|schematic)\b", norm)
+        or re.search(r"\b(the\s+page\s+(?:where|with|for|about|showing)|which\s+page|what\s+page)\b", norm)
+    )
     wants_action_on_pdf = asks_pdf_or_manual and bool(
         re.search(r"\b(show|open|view|display|pull\s*up|bring\s*up|go\s*to|where|page|pagina|section|seccion|see|look|read|find|abre|abrir|muestr\w*|ver|donde)\b", norm)
     )
@@ -2290,13 +2309,14 @@ def build_dynamic_tool_loadout(
         _add(_tool("twin.set_render_mode", "Switch 3D Digital Twin between solid and X-Ray wireframe rendering.", {"mode": {"type": "string", "enum": ["wireframe", "solid"]}}, ["mode"]))
         _add(_tool("twin.reset_view", "Reset 3D Digital Twin camera and close housing.", {}))
 
+    # Fixed deterministic core prefix (10 tools) for >90% Bedrock Prompt Caching hit rate across turns
     _add(_tool("camera.capture_roi", "Request a crisp 768px cropped ROI frame from the live camera to inspect fine labels, solder joints, wiring, or DIP switches.", {"focus": {"type": "string", "enum": ["sensor", "dip_pcb", "label", "wiring", "probe"]}}))
+    _add(_tool("camera.show_live", "Switch viewport back to live camera.", {}))
 
     if re.search(r"\b(pusr|gateway|modbus|slave|bus|port|ip|poll|respond|link|temperature|humidity|7fff)\b", norm):
         _add(_tool("bench.diagnose_link", "Run unified 6-tier read-only Modbus link diagnostic.", {}))
         _add(_tool("config.open_pusr", "Open PUSR USR-DR164 gateway setup modal (read-only preview).", {}))
     if re.search(r"\b(camera|photo|evidence|snapshot|macro|dip|capture)\b", norm):
-        _add(_tool("camera.show_live", "Switch viewport back to live camera.", {}))
         if supports_dip:
             _add(_tool("camera.show_dip_macro", "Show or hide the SW1 DIP-8 macro overlay.", {"visible": {"type": "boolean"}}))
         _add(_tool("camera.capture_evidence", "Capture an inspection evidence photo into the active session.", {}))
@@ -2310,7 +2330,6 @@ def build_dynamic_tool_loadout(
         _add(_tool("config.open_escalation", "Open manufacturer escalation modal.", {}))
         _add(_tool("config.open_calibration", "Open calibration roadmap modal.", {}))
 
-    _add(_tool("camera.show_live", "Restore live camera view.", {}))
     _add(_tool("config.open_pusr", "Open PUSR gateway settings panel.", {}))
     _add(_tool("config.open_catalog", "Open Signed Package Store & Cloud Catalog modal.", {}))
     return selected

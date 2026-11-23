@@ -22,10 +22,6 @@
     <string>200</string>
     <key>LSRequiresIPhoneOS</key>
     <true/>
-    <key>UIDeviceFamily</key>
-    <array>
-        <integer>2</integer>
-    </array>
     <key>UIRequiredDeviceCapabilities</key>
     <array>
         <string>arm64</string>
@@ -71,9 +67,9 @@
     <key>UILaunchScreen</key>
     <dict/>
     <key>NSCameraUsageDescription</key>
-    <string>FieldScan CAD uses the iPad Air M4 camera and connected USB-C UVC cameras for 30 FPS optical inspection and DIP-8 switch verification of the TZ THT-02 sensor.</string>
+    <string>FieldScan CAD uses the iPad/iPhone camera and connected USB-C UVC cameras for optical inspection and DIP-8 switch verification of industrial sensors.</string>
     <key>NSMicrophoneUsageDescription</key>
-    <string>FieldScan CAD uses the microphone for 100% offline English voice commands with Liquid AI LFM3-Audio-2B.</string>
+    <string>FieldScan CAD uses the microphone for hands-free and push-to-talk industrial voice commands.</string>
     <key>NSSpeechRecognitionUsageDescription</key>
     <string>FieldScan CAD uses on-device speech recognition for 100% offline English voice commands and hands-free repair diagnostics.</string>
     <key>NSLocalNetworkUsageDescription</key>

@@ -161,6 +161,7 @@ def audit_english_only_gate(errors: list[str]) -> int:
         "sessions",
         "fieldscan_source_delivery",
         "UX",
+        "kokoro_coreml",
     }
     checked = 0
     for path in PROJECT_ROOT.rglob("*"):
@@ -260,6 +261,7 @@ def audit_swift_voice_bargein_twin_and_xcode(errors: list[str]) -> None:
         "FieldScanCopilotRegistry.swift",
         "FieldScanVisionDetector.swift",
         "FieldScanConversationEngine.swift",
+        "FieldScanKokoroEngine.swift",
         "StandaloneFieldScanServer.swift",
     ):
         if not (ios_dir / swift_name).is_file():

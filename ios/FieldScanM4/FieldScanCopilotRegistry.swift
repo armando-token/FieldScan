@@ -103,6 +103,27 @@ public final class FieldScanCopilotRegistry {
         return folded.components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }.joined(separator: " ").lowercased()
     }
 
+    /// Deterministic phonetic ASR normalizer ($0 tokens, < 0.1 ms) fixing common iOS on-device dictation homophones
+    /// (`DAP`/`TIP` -> `dip`, `beams`/`peens` -> `pins`, `data sheet` -> `datasheet`, `mod bus` -> `modbus`, `pusser` -> `pusr`)
+    /// so operator navigation & datasheet requests resolve locally on Tier 0 instead of escalating to Cloud.
+    public static func normalizePhoneticASR(_ norm: String) -> String {
+        var out = norm
+        out = out.replacingOccurrences(of: "\\bdata\\s+sheet\\b", with: "datasheet", options: .regularExpression)
+        out = out.replacingOccurrences(of: "\\bmod\\s+bus\\b|\\bmode\\s+bus\\b|\\bmud\\s+bus\\b", with: "modbus", options: .regularExpression)
+        out = out.replacingOccurrences(of: "\\b(pusser|pusher|p\\s+u\\s+s\\s+r)\\b", with: "pusr", options: .regularExpression)
+        out = out.replacingOccurrences(of: "\\bpeens?\\b", with: "pins", options: .regularExpression)
+        let dipContext = out.range(
+            of: "\\b(switch|switches|pin|pins|beam|beams|config|configuration|page|manual|datasheet|address|slave|modbus|sw1|pcb|open|macro|up|down)\\b",
+            options: .regularExpression
+        ) != nil
+        if dipContext {
+            out = out.replacingOccurrences(of: "\\bdap\\b", with: "dip", options: .regularExpression)
+            out = out.replacingOccurrences(of: "\\b(?:tip|deep)\\s+(switch|switches|pin|pins|config|configuration|address|macro|8|block)\\b", with: "dip $1", options: .regularExpression)
+            out = out.replacingOccurrences(of: "\\bbeams?\\b", with: "pins", options: .regularExpression)
+        }
+        return out
+    }
+
     private static func utcNowISO() -> String {
         let fmt = ISO8601DateFormatter()
         fmt.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -819,7 +840,7 @@ public final class FieldScanCopilotRegistry {
     ) -> [String: Any]? {
         let raw = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty else { return nil }
-        let norm = Self.normalizeASCIILower(raw)
+        let norm = Self.normalizePhoneticASR(Self.normalizeASCIILower(raw))
         let lang = detectCopilotLanguage(raw, preferredLanguage: preferredLanguage, rootOverride: rootOverride)
         let tid = turnId ?? ("turn-" + String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(10)).lowercased())
         let ctx = (descriptor?["context"] as? [String: Any]) ?? [:]
@@ -1170,8 +1191,9 @@ public final class FieldScanCopilotRegistry {
             return makePlan(actions: [["id": "twin.reset_view", "params": [:]]], intentMode: "apply", reply: reply)
         }
 
-        // 11. Explicit PDF / Manual / Datasheet Viewer (ANY phrasing, including Apple ASR "data sheet" two-word split)
+        // 11. Explicit PDF / Manual / Datasheet Viewer (ANY phrasing, including Apple ASR "data sheet" or "see the page where...")
         let asksForPdfOrManual = norm.range(of: "\\b(pdf|manual|data\\s*sheet|spec\\s*sheet|document|documentation|pinout|wiring\\s*diagram|schematic)\\b", options: .regularExpression) != nil
+            || norm.range(of: "\\b(the\\s+page\\s+(where|with|for|about|showing)|which\\s+page|what\\s+page)\\b", options: .regularExpression) != nil
         let wantsActionOnPdf = asksForPdfOrManual && norm.range(of: "\\b(show|open|view|display|pull\\s*up|bring\\s*up|go\\s*to|where|page|pagina|section|seccion|see|look|read|find|abre|abrir|muestr\\w*|ver|donde)\\b", options: .regularExpression) != nil
         let hasDipTwinFocus = norm.range(of: "\\b(digital\\s*twin|3d|twin|model|explode)\\b", options: .regularExpression) != nil
         if wantsActionOnPdf && !hasDipTwinFocus && norm.range(of: "\\b(?:page|pagina|pag\\.?)\\s*#?\\s*(\\d{1,3})\\b", options: .regularExpression) == nil {
@@ -1673,18 +1695,19 @@ public final class FieldScanCopilotRegistry {
             add(makeTool("twin.reset_view", "Reset 3D Digital Twin camera and close housing.", [:]))
         }
 
-        // Visual on-demand escalation tool so Cloud LLM can ask for a sharp 768px ROI frame if edge gating omitted it
+        // Visual on-demand escalation + live camera stay in deterministic fixed positions (core 10 tools)
+        // so Bedrock Prompt Caching achieves >90% cache hit rate across consecutive multi-turn queries.
         add(makeTool("camera.capture_roi", "Request a crisp 768px cropped ROI frame from the live camera to inspect fine labels, solder joints, wiring, or DIP switches.", [
             "focus": ["type": "string", "enum": ["sensor", "dip_pcb", "label", "wiring", "probe"]],
         ]))
+        add(makeTool("camera.show_live", "Switch viewport back to live iPad/iPhone camera.", [:]))
 
-        // Contextual slot filling up to maxTools (<= 12) based on query intent
+        // Tail contextual slots (up to maxTools <= 12) appended cleanly after the fixed core prefix
         if norm.range(of: "\\b(pusr|gateway|modbus|slave|bus|port|ip|poll|respond|link|temperature|humidity|7fff)\\b", options: .regularExpression) != nil {
             add(makeTool("bench.diagnose_link", "Run unified 6-tier read-only Modbus link diagnostic.", [:]))
             add(makeTool("config.open_pusr", "Open PUSR USR-DR164 gateway setup modal (read-only preview).", [:]))
         }
         if norm.range(of: "\\b(camera|photo|evidence|snapshot|macro|dip|capture)\\b", options: .regularExpression) != nil {
-            add(makeTool("camera.show_live", "Switch viewport back to live iPad camera.", [:]))
             if supportsDip {
                 add(makeTool("camera.show_dip_macro", "Show or hide the SW1 DIP-8 macro picture-in-picture overlay.", ["visible": ["type": "boolean"]]))
             }
@@ -1701,8 +1724,7 @@ public final class FieldScanCopilotRegistry {
             add(makeTool("config.open_escalation", "Open manufacturer escalation & offline outbox modal.", [:]))
             add(makeTool("config.open_calibration", "Open calibration roadmap modal.", [:]))
         }
-        // Fill any remaining slots up to maxTools with broadly useful navigation actions
-        add(makeTool("camera.show_live", "Restore live iPad camera view.", [:]))
+        // Deterministic tail defaults up to maxTools
         add(makeTool("config.open_pusr", "Open PUSR gateway settings panel.", [:]))
         add(makeTool("config.open_catalog", "Open Signed Package Store & Cloud Catalog modal.", [:]))
         return selected

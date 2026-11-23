@@ -63,8 +63,8 @@ _DEFAULT_ASSISTANT_SYSTEM_PROMPT = (
 )
 _FRONTIER_VISUAL_ESCALATION_RE = re.compile(
     r"\b(corrosi\w*|burn\w*|charred|melted|damage\w*|broken|frayed|short\s*circuit|"
-    r"solder|pcb\s+fault|diagnos\w*\s+fault|root\s+cause|compare|multi[\-\s]?step|inspect\s+closely|"
-    r"read\s+the\s+label|serial\s+number|part\s+number|identify\s+this)\b",
+    r"solder|crack\w*|pcb\s+fault|inspect\s+closely|"
+    r"read\s+(?:the\s+)?label|serial(?:\s+number)?|part\s+number)\b",
     re.IGNORECASE,
 )
 

@@ -246,8 +246,22 @@ public final class FieldScanRuntimeConfig {
         }
     }
 
-    /// Unloads in-process `llama.cpp` when Hybrid Cloud AI is active to free ~3.8 GB RAM and 100% of the M4 9-core Metal GPU for Three.js 60 FPS.
+    /// Minimum physical RAM (GB) required before launching an in-process 3.8 GB GGUF `llama.cpp` server.
+    /// iPhone 13 Pro Max (6 GB RAM) stays strictly below this threshold so iOS jetsam never terminates the app.
+    public static let minimumRamGBForLocalLlama: Double = 8.5
+
+    /// True when running on a compact memory device (e.g., iPhone 6 GB RAM) that must never allocate local GGUF weights.
+    public var isLowRamDeviceForLocalLlama: Bool {
+        let physicalGB = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824.0
+        return physicalGB < Self.minimumRamGBForLocalLlama
+    }
+
+    /// Unloads in-process `llama.cpp` on `< 8.5 GB` RAM devices (iPhone) or when Hybrid Cloud AI is active
+    /// to free ~3.8 GB RAM and 100% of the Metal GPU for 60 FPS Three.js and Kokoro-82M CoreML ANE speech.
     public var shouldLaunchLocalLlamaInProcess: Bool {
+        if isLowRamDeviceForLocalLlama {
+            return false
+        }
         if cloudAssistantEnabled && (cloudCatalogSyncEnabled || cloudAssistantTransport == "direct_bedrock") {
             return false
         }
@@ -325,6 +339,7 @@ public final class FieldScanRuntimeConfig {
         let usedGB = max(0.0, physicalGB - availGB)
         let increasedLimit = availGB > 4.5 || physicalGB >= 11.0
 
+        let archLabel = physicalGB >= 9.0 ? "arm64-apple-m4-metal3" : "arm64-apple-ios-metal3"
         return FieldScanMemoryTelemetry(
             physicalMemoryBytes: physicalBytes,
             physicalMemoryGB: physicalGB,
@@ -332,7 +347,7 @@ public final class FieldScanRuntimeConfig {
             availableMemoryGB: availGB,
             usedMemoryEstimateGB: usedGB,
             increasedMemoryLimitActive: increasedLimit,
-            deviceArchitecture: "arm64-apple-m4-metal3"
+            deviceArchitecture: archLabel
         )
     }
 

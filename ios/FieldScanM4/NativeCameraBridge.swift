@@ -23,8 +23,8 @@ public final class NativeCameraBridge: NSObject, AVCaptureVideoDataOutputSampleB
 
     public private(set) var isRunning: Bool = false
     public private(set) var activeDeviceName: String = "None"
-    public var jpegQuality: CGFloat = 0.88
-    public var targetFPS: Int32 = 25
+    public var jpegQuality: CGFloat = 0.78
+    public var targetFPS: Int32 = 20
     public var pushToBackendEnabled: Bool = false
     public var onFrameCapturedBase64: ((String, Int, Int) -> Void)?
 

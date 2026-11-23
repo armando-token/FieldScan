@@ -9557,8 +9557,8 @@ function bootstrap() {
   setTimeout(finishBoot, 450);
 
   pollVisionSpatialTelemetry();
-  setInterval(pollTelemetry, 650);
-  setInterval(pollVisionSpatialTelemetry, 115);
+  setInterval(pollTelemetry, 1000);
+  setInterval(pollVisionSpatialTelemetry, 160);
 
   window.encodeFloat32To16kHzWavBlob = encodeFloat32To16kHzWavBlob;
   window.startIpadCameraStream = startIpadCameraStream;

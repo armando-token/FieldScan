@@ -83,16 +83,16 @@
       "size_bytes": 3189
     },
     "static/app.js": {
-      "sha256": "01c7176ce0692894524e301fa4deb50b33c208b5d2cfed42ec4855163e532ff0",
-      "size_bytes": 366158
+      "sha256": "03d13b46978c25edfae259d687b0182b3ab33a37346eb86ef09b553adc554def",
+      "size_bytes": 366159
     },
     "static/index.html": {
-      "sha256": "7646377cb3c3206c440bed2fe298576cfd28fe5f86ed322a98e1be0c1e2a4dd4",
+      "sha256": "805a63cfa720254383d17debcc5e41c2daba4bdb38d35783c7cf11340f91930d",
       "size_bytes": 46459
     },
     "static/styles.css": {
-      "sha256": "a43d037dec91efc4b9783c0462260e45a94f51d82e668424ca75c915fdd864b7",
-      "size_bytes": 51241
+      "sha256": "fec251e2bd27e938f14c35aef87af1d379fcd0590c7bba6f065311cd1eaaa40c",
+      "size_bytes": 52458
     },
     "static/vendor/BufferGeometryUtils.js": {
       "sha256": "448c8dc2e08075d2e7ab9c915075fcdaf95b39e3875d6aedd97c4e38d9c2d9dd",
@@ -132,5 +132,5 @@
     }
   },
   "schema_version": 1,
-  "tree_sha256": "cb0246b4aac0b12eb0729748543f77243a7a562742b4b2910775d59eba99e431"
+  "tree_sha256": "76ba36f2e99e6bae96608a8d2474babe1e6c59a78468d9e837d2167be5e28426"
 }

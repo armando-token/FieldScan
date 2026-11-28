@@ -152,7 +152,11 @@ def test_modbus_tcp_rs485_usb_bridge_and_linklocal_offline_guard(monkeypatch: py
     scripts_dir = str(PROJECT_ROOT / "scripts")
     if scripts_dir not in sys.path:
         sys.path.insert(0, scripts_dir)
+    import start_rs485_usb_bridge
     from start_rs485_usb_bridge import start_background_bridge
+
+    # Keep simulated bridge deterministic even when unrelated USB modems are attached to the host
+    monkeypatch.setattr(start_rs485_usb_bridge, "discover_serial_ports", lambda: [])
 
     # Verify offline guard permits loopback and 169.254.x.x USB-C tether while blocking public IPs
     monkeypatch.setenv("FIELDSCAN_ALLOW_USB_TETHER", "1")

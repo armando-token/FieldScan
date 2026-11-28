@@ -37,3 +37,4 @@ packages = ["src/fieldscan"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 norecursedirs = ["fieldscan_source_delivery", "vendor", "ios", ".venv", ".git"]
+asyncio_default_fixture_loop_scope = "function"

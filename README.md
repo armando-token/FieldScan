@@ -12,14 +12,15 @@
 </p>
 
 <p align="center">
-  <a href="scripts/audit_no_regressions.py"><img src="https://img.shields.io/badge/audit_gate-0_errors_%C2%B7_346_files-2EA043?style=flat-square&labelColor=0F172A" alt="Anti-regression audit gate passing" /></a>
-  <a href="tests/"><img src="https://img.shields.io/badge/edge_%2B_swift_tests-97_passing-2EA043?style=flat-square&logo=pytest&logoColor=white" alt="97 Edge and Swift contract tests passing" /></a>
+  <a href="https://github.com/armando-token/FieldScan/releases"><img src="https://img.shields.io/github/v/release/armando-token/FieldScan?style=flat-square&color=6366F1&labelColor=0F172A" alt="Latest Release" /></a>
+  <a href="scripts/audit_no_regressions.py"><img src="https://img.shields.io/badge/audit_gate-0_errors_%C2%B7_acyclic_DAG-2EA043?style=flat-square&labelColor=0F172A" alt="Anti-regression audit gate passing" /></a>
+  <a href="tests/"><img src="https://img.shields.io/badge/edge_%2B_swift_tests-102_passing-2EA043?style=flat-square&logo=pytest&logoColor=white" alt="102 Edge, Swift and Repo Hygiene tests passing" /></a>
   <a href="cloud/tests/"><img src="https://img.shields.io/badge/cloud_cad_v2_tests-20_passing-2EA043?style=flat-square&logo=pytest&logoColor=white" alt="20 Cloud CAD v2 PBR tests passing" /></a>
   <a href="ios/FieldScanM4/"><img src="https://img.shields.io/badge/iPad_Air_M4-Swift_%C2%B7_arm64--ios-0F172A?style=flat-square&logo=apple&logoColor=white" alt="Native iPad Air M4 Swift app" /></a>
   <a href="SECURITY.md"><img src="https://img.shields.io/badge/packages-Ed25519_%2B_SHA--256-6366F1?style=flat-square" alt="Ed25519 and SHA-256 verified packages" /></a>
   <a href="SECURITY.md#1-operational-safety-boundaries-industrial-pilot-gate"><img src="https://img.shields.io/badge/modbus_pilot-Read--Only_FC03-F59E0B?style=flat-square" alt="Read-Only Modbus FC03 safety gate" /></a>
   <a href="ios/FieldScanM4/FieldScanVisionDetector.swift"><img src="https://img.shields.io/badge/M4_vision-1.96_ms%2Fframe-0D9488?style=flat-square" alt="1.96 ms per frame on Apple M4" /></a>
-  <a href="https://www.python.org/"><img src="https://img.shields.io/badge/python-3.10_%7C_3.12-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.10 to 3.12" /></a>
+  <a href="https://www.python.org/"><img src="https://img.shields.io/badge/python-3.11_%7C_3.12-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.11 to 3.12" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-2EA043?style=flat-square" alt="MIT License" /></a>
 </p>
 
@@ -57,7 +58,7 @@
 | **Hands-Free LIVE Voice (`.voiceChat` AEC Barge-In) & Push-to-Talk** — Instant TTS interruption, stuck-state auto-recovery, 2.2 s echo filter & CoreAudio serial-queue deadlock guard | ✅ Delivered | [`StandaloneFieldScanServer.swift`](ios/FieldScanM4/StandaloneFieldScanServer.swift) · [`FieldScanSessionEngine.swift`](ios/FieldScanM4/FieldScanSessionEngine.swift) |
 | **60 FPS Three.js Digital Twin & `< 2 ms` Optical Vision** — Parametric + Cloud glTF 2.0 PBR twins (`Solid`/`X-Ray`/`Explode`/`Rotate`/DIP-8 rockers), `1.96 ms` M4 integral-image carpet-proof detector & YCrCb+HSV hand/tool masking | ✅ Delivered | [`static/app.js`](static/app.js) · [`FieldScanVisionDetector.swift`](ios/FieldScanM4/FieldScanVisionDetector.swift) |
 | **Read-Only Pilot Modbus-TCP (`PUSR USR-DR164 :502`) & Modbus-RTU (`FT2232HL`)** — AP-first 1-tap PUSR setup, bounded 4096 B MBAP parser, CRC-16 (`0xA001`), `0x7FFF` probe-fault sentinel, 6-tier link diagnostics & bus-target isolation | ✅ Delivered | [`ModbusTCPClient.swift`](ios/FieldScanM4/ModbusTCPClient.swift) · [`modbus_tcp.py`](src/fieldscan/modbus_tcp.py) · [`modbus_rtu.py`](src/fieldscan/modbus_rtu.py) |
-| **Authoritative SQLite Sessions, `IA-04` Grounding & Compliance Exports** — Pinned manifests, explicit confirmation (`DAT-03`/`DAT-04`), zero-false-claim grounding filter & `.PDF` / `.JSON` / `.DXF` / `.STL` / `.ZIP` sign-off dossiers | ✅ Delivered | [`session_engine.py`](src/fieldscan/session_engine.py) · [`cad_builder.py`](src/fieldscan/cad_builder.py) · [`escalator.py`](src/fieldscan/escalator.py) |
+| **Authoritative SQLite Sessions, `IA-04` Grounding & Compliance Exports** — Pinned manifests, explicit confirmation (`DAT-03`/`DAT-04`), zero-false-claim grounding filter & `.PDF` / `.JSON` / `.DXF` / `.STL` / `.ZIP` sign-off dossiers | ✅ Delivered | [`session_engine.py`](src/fieldscan/session_engine.py) · [`cad_exporter.py`](src/fieldscan/cad_exporter.py) · [`live_repair.py`](src/fieldscan/live_repair.py) |
 | **Permanent Anti-Regression, Acyclic DAG & English-Only Audit Gate** — Automated verification across Python DAG, 338 English-only source files, 32/32 SHA-256 `BundleResources` & Swift parity contracts | ✅ Delivered | [`audit_no_regressions.py`](scripts/audit_no_regressions.py) · [`run_swift_contract_tests.swift`](scripts/run_swift_contract_tests.swift) |
 
 <details>
@@ -84,7 +85,7 @@
 
 ## 1. System Architecture
 
-FieldScan separates **air-gapped plant execution (Edge)** from **opt-in sensor knowledge synthesis (Cloud)** using a fail-closed cryptographic package boundary. See [`ARCHITECTURE.md`](ARCHITECTURE.md) for state machines, module graphs, and protocol schemas.
+FieldScan separates **air-gapped plant execution (Edge)** from **opt-in sensor knowledge synthesis (Cloud)** using a fail-closed cryptographic package boundary. See [`ARCHITECTURE.md`](ARCHITECTURE.md) for all **6 Mermaid architectural diagrams** (End-to-End Topology, 19-Module Acyclic Python DAG, Voice/Copilot Barge-In Sequence, Read-Only Modbus Safety Gate, Session Lifecycle State Machine, and Cloud CAD v2 PBR Pipeline).
 
 ```mermaid
 flowchart TB
@@ -205,10 +206,12 @@ uv run pytest -q
 
 ### 4. Full Verification & Anti-Regression Gate
 ```bash
+uv sync --extra dev --python 3.12
 uv run python scripts/sync_manifest.py --sync-bundle --verify
 node --check static/app.js
 uv run python scripts/audit_no_regressions.py
 uv run pytest -q
+(cd cloud && uv sync --group dev --python 3.12 && uv run pytest -q)
 ```
 
 ---
@@ -219,9 +222,9 @@ Every claim below corresponds to executed automated tests or live hardware runs 
 
 | Verification Gate / Hardware Proof | Target Environment | Measured Result | Status |
 |---|---|---|---|
-| **Edge + Copilot + Cloud Catalog Matrix (`pytest`)** | macOS `arm64` (Python 3.12) | `97 passed, 0 failed` (incl. Swift CLI contracts Sections 1–12c) | **PASS** |
-| **Cloud 5-Stage CAD v2 PBR + Auth + Worker (`cloud/tests/`)** | Linux `x86_64` (`bx_a3burasy`, Python 3.12) | `20 passed, 0 failed` | **PASS** |
-| **Permanent Anti-Regression & English-Only Audit** | `scripts/audit_no_regressions.py` | `338` English-only files, `19` acyclic Python modules, `0` errors | **PASS** |
+| **Edge + Copilot + Cloud Catalog + Hygiene Matrix (`pytest`)** | macOS `arm64` (Python 3.12, CI `macos-15`) | `102 passed, 0 failed` (incl. Swift CLI contracts Sections 1–12c) | **PASS** |
+| **Cloud 5-Stage CAD v2 PBR + Auth + Worker (`cloud/tests/`)** | Linux `x86_64` (Python 3.12, CI `ubuntu-latest`) | `20 passed, 0 failed` | **PASS** |
+| **Permanent Anti-Regression & English-Only Audit** | `scripts/audit_no_regressions.py` | `19` acyclic Python modules, 100% English gate, `0` errors | **PASS** |
 | **iOS `BundleResources` Integrity** | `scripts/sync_manifest.py --verify` | `32 / 32` files, `100%` SHA-256 parity | **PASS** |
 | **Native iPad Air M4 Compilation** | Xcode `arm64-apple-ios` (Release) | `18 / 18` Swift files typechecked, `** BUILD SUCCEEDED **` | **PASS** |
 | **Real Physical Hardware Telemetry** | `PUSR USR-DR164 V1.0.15` + `TZ THT-02` | Direct AP `10.10.100.254:502` live read-only `FC03` on Slave `#1` | **VERIFIED** |
@@ -251,6 +254,7 @@ FieldScan/
 ├── pyproject.toml & uv.lock                   # Deterministic Python 3.10–3.12 Edge environment
 │
 ├── .github/
+│   ├── workflows/ci.yml                       # GitHub Actions CI: macOS Edge+Swift Parity & Linux Cloud CAD v2 tests
 │   ├── ISSUE_TEMPLATE/                        # Structured YAML bug report & feature request forms
 │   └── PULL_REQUEST_TEMPLATE.md               # Verification & safety checklist
 │
@@ -263,11 +267,11 @@ FieldScan/
 │   ├── copilot_registry.py                    # 32-action bounded registry & LLM [[ACTION:...]] directive parser
 │   ├── lfm_engine.py & scene_and_chat_router.py # On-device VLM, ASR, Piper TTS & multimodal intent router
 │   ├── twin_controller.py & manual_navigator.py # Deterministic 3D twin controller & verified datasheet resolver
-│   ├── video_scanner.py                       # 30 FPS OpenCV scanner, skin/tool masking & DIP-8 macro
+│   ├── vision_scanner.py & mac_uvc_worker.py  # 30 FPS OpenCV scanner, skin/tool masking & DIP-8 macro
 │   ├── modbus_tcp.py & modbus_rtu.py          # Read-only FC03 PUSR MBAP TCP (:502) & FT2232HL RTU master
 │   ├── session_engine.py & offline_guard.py   # SQLite session FSM, IA-04 grounding & Airplane Mode socket guard
 │   ├── catalog_store.py & catalog_client.py   # Ed25519 + SHA-256 package verifier & opt-in Cloud client
-│   └── cad_builder.py & escalator.py          # Parametric .DXF/.STL generator & offline .ZIP/.EML packager
+│   └── cad_exporter.py, live_repair.py & pdf_ingest.py # Parametric .DXF/.STL generator, guided repair & PDF ingestion
 │
 ├── cloud/                                     # Opt-In FieldScan Cloud Control Plane & 5-Stage CAD v2 Worker
 │   ├── fieldscan_cloud/
@@ -288,6 +292,6 @@ FieldScan/
 ├── knowledge/                                 # Verified specs, manual index, SHA-256 resource manifest & golden contracts
 ├── assets/                                    # Official TZ THT-02 datasheet PDF & pre-rendered offline pages
 ├── scripts/                                   # Build, BundleResources sync, permanent audit gate & Swift contract runner
-├── tests/                                     # 97 Edge, Copilot, Cloud Catalog & Swift parity tests
+├── tests/                                     # 102 Edge, Copilot, Cloud Catalog, Swift parity & repo hygiene tests
 └── docs/                                      # Technical glue guides (01..13) & Retina HMI visuals
 ```

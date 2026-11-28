@@ -664,7 +664,7 @@ def test_stage3_vlm_providers_openai_gemini_anthropic(tmp_path: Path):
         assert str(req.url) == "https://bedrock-runtime.us-west-2.amazonaws.com/model/us.amazon.nova-pro-v1%3A0/converse"
         assert req.headers.get("authorization") == "Bearer bedrock-api-key"
         body = json.loads(req.content.decode("utf-8"))
-        assert body["system"] == [{"text": "s"}]
+        assert body["system"] == [{"text": "s"}, {"cachePoint": {"type": "default"}}]
         user_blocks = body["messages"][-1]["content"]
         assert user_blocks[0]["image"]["format"] == "png"
         assert len(user_blocks[0]["image"]["source"]["bytes"]) > 20

@@ -1,6 +1,11 @@
 <h1 align="center">FieldScan</h1>
 
 <p align="center">
+  <a href="https://lnkd.in/p/gfPuUskD"><img src="https://img.shields.io/badge/Boat_Hackathon_Finalist-Live_Hardware_Demo_%C2%B7_ShowBoat_Demo_Day_SF-F59E0B?style=for-the-badge&labelColor=0F172A" alt="Boat Hackathon Finalist — Live Hardware Demo at ShowBoat Demo Day, San Francisco" /></a><br/>
+  <sub>Selected Finalist &amp; live-demoed on real industrial hardware aboard <em>The Historic Klamath</em> (Pier 9, San Francisco) · Built to eliminate the 50% healthy-sensor swap rate in air-gapped plants, ships, and mines — <a href="https://lnkd.in/p/gfPuUskD">Read the ShowBoat Demo Day recap →</a></sub>
+</p>
+
+<p align="center">
   <strong>Offline-First Industrial 3D Digital Twin, Live Optical Vision, Voice Copilot &amp; Read-Only Modbus SCADA</strong><br/>
   <sub>Native iPad Air M4 (12 GB) Standalone App · Workstation Studio · Opt-In Ed25519-Signed Cloud CAD v2 PBR Pipeline</sub><br/><br/>
   Point an iPad at an industrial sensor in an air-gapped plant. FieldScan locks onto the physical hardware in <code>&lt; 2 ms</code>, manipulates a 1:1 interactive 3D Digital Twin and verified OEM datasheet by voice, reads live Modbus-RTU/TCP telemetry safely (read-only <code>FC03</code>), and — when opted in — synthesizes new sensor twins and manuals on demand from FieldScan Cloud.

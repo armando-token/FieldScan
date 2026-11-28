@@ -165,6 +165,38 @@ public final class StandaloneFieldScanServer: NSObject, AVSpeechSynthesizerDeleg
     private var hasInitializedLiveSmoothing: Bool = false
     private var cachedLiveAnalysis: FieldScanLiveVisionResult?
     private var lastLiveAnalysisSeq: Int = 0
+    private var lastLiveAnalysisUptime: TimeInterval = 0
+    private var lastAnalyzedCameraTimestamp: TimeInterval = 0
+    private var lastSessionFrameIngestUptime: TimeInterval = 0
+    private var lastHudRenderUptime: TimeInterval = 0
+    private var lastDipRenderUptime: TimeInterval = 0
+    private var lastHudRenderSeq: Int = -1
+    private var lastDipRenderSeq: Int = -1
+    private var audioSessionInVoiceChatMode: Bool = false
+
+    #if canImport(UIKit)
+    private struct LazyCameraOverlayState {
+        let seq: Int
+        let useLiveCamera: Bool
+        let isHardwareCameraMode: Bool
+        let sensorDetected: Bool
+        let mbHealthy: Bool
+        let angleDeg: Double
+        let cx: CGFloat
+        let cy: CGFloat
+        let slaveId: Int
+        let dipBits: [Int]
+        let quadPts: [[Int]]
+        let glandPt: [Int]
+        let tipPt: [Int]
+        let dipCenterPt: [Int]
+        let hasDipFocusPoint: Bool
+        let anomalyDetected: Bool
+        let isPcbOpen: Bool
+        let anomalyPt: [Int]?
+    }
+    private var latestLazyOverlay: LazyCameraOverlayState?
+    #endif
 
     private var frameSequence: Int = 0
     private var fpsEMA: Double = 25.0
@@ -243,6 +275,9 @@ public final class StandaloneFieldScanServer: NSObject, AVSpeechSynthesizerDeleg
 
     /// Lock-only TTS check (`caller must hold stateLock`). Never touches `AVSpeechSynthesizer` off the main thread.
     private func isTtsSpeakingLocked(now: TimeInterval) -> Bool {
+        if FieldScanKokoroEngine.shared.isSpeaking {
+            return true
+        }
         if ttsSpeakingFlag {
             if now <= ttsExpectedEndUptime {
                 return true
@@ -331,10 +366,10 @@ public final class StandaloneFieldScanServer: NSObject, AVSpeechSynthesizerDeleg
         startBackgroundTimers()
         startNetworkListener()
 
-        // Automatically activate iPad camera capture when initial mode is "usb" or "ipad_camera"
+        // Automatically activate iPad/iPhone camera capture when initial mode is "usb" or "ipad_camera"
         let initialMode = currentCameraMode()
         if initialMode == "usb" || initialMode == "ipad_camera" {
-            NativeCameraBridge.shared.startCapture(preferredSource: "back", targetFPS: 24, completion: nil)
+            NativeCameraBridge.shared.startCapture(preferredSource: "back", targetFPS: 15, completion: nil)
         }
     }
 
@@ -458,21 +493,40 @@ public final class StandaloneFieldScanServer: NSObject, AVSpeechSynthesizerDeleg
         FieldScanSessionEngine.shared.invalidateLiveConnection(reason: "app_suspended")
     }
 
-    private func configureAudioSessionForOfflineVoice(force: Bool = false) {
+    private func configureAudioSessionForOfflineVoice(force: Bool = false, preferWidebandPlayback: Bool = false) {
         #if os(iOS)
-        if audioSessionConfigured && !force {
+        stateLock.lock()
+        let micActive = handsFreeActive || pttRecordingActive
+        let wantVoiceChat = !preferWidebandPlayback || micActive
+        let alreadyMatching = audioSessionConfigured && (audioSessionInVoiceChatMode == wantVoiceChat)
+        stateLock.unlock()
+
+        if alreadyMatching && !force {
             return
         }
         let session = AVAudioSession.sharedInstance()
         do {
-            // `.voiceChat` activates M4 hardware Acoustic Echo Cancellation (AEC) so user can barge-in mid-TTS
-            try session.setCategory(
-                .playAndRecord,
-                mode: .voiceChat,
-                options: [.defaultToSpeaker, .allowBluetoothHFP, .allowBluetoothA2DP, .mixWithOthers]
-            )
+            try? session.setPreferredSampleRate(48_000.0)
+            if wantVoiceChat {
+                // `.voiceChat` activates Apple hardware Acoustic Echo Cancellation (AEC) so user can barge-in mid-TTS
+                try session.setCategory(
+                    .playAndRecord,
+                    mode: .voiceChat,
+                    options: [.defaultToSpeaker, .allowBluetoothHFP, .allowBluetoothA2DP, .mixWithOthers]
+                )
+            } else {
+                // Wideband neural playback mode for Kokoro-82M 24 kHz clarity without narrowband HFP telephony squeeze
+                try session.setCategory(
+                    .playAndRecord,
+                    mode: .spokenAudio,
+                    options: [.defaultToSpeaker, .allowBluetoothA2DP, .mixWithOthers]
+                )
+            }
             try session.setActive(true, options: [])
+            stateLock.lock()
             audioSessionConfigured = true
+            audioSessionInVoiceChatMode = wantVoiceChat
+            stateLock.unlock()
         } catch {
             do {
                 try session.setCategory(
@@ -481,7 +535,10 @@ public final class StandaloneFieldScanServer: NSObject, AVSpeechSynthesizerDeleg
                     options: [.defaultToSpeaker, .allowBluetoothHFP, .allowBluetoothA2DP, .mixWithOthers]
                 )
                 try session.setActive(true, options: [])
+                stateLock.lock()
                 audioSessionConfigured = true
+                audioSessionInVoiceChatMode = wantVoiceChat
+                stateLock.unlock()
             } catch {
                 // Non-fatal if another audio session is active
             }
@@ -495,7 +552,7 @@ public final class StandaloneFieldScanServer: NSObject, AVSpeechSynthesizerDeleg
 
     private func startBackgroundTimers() {
         let rTimer = DispatchSource.makeTimerSource(queue: renderQueue)
-        rTimer.schedule(deadline: .now() + 0.04, repeating: 0.04, leeway: .milliseconds(5))
+        rTimer.schedule(deadline: .now() + 0.066, repeating: 0.066, leeway: .milliseconds(15))
         rTimer.setEventHandler { [weak self] in
             self?.renderWorkbenchOrCameraStep()
         }
@@ -1353,6 +1410,130 @@ public final class StandaloneFieldScanServer: NSObject, AVSpeechSynthesizerDeleg
             return
         }
 
+        // 16a-bis. Hybrid Cloud AI Assistant Configuration & Telemetry (`/api/assistant/status`, `/api/assistant/config`)
+        if req.method == "GET" && path == "/api/assistant/status" {
+            let localTel = FieldScanCatalogClient.shared.getAssistantTelemetry()
+            let checkRemote = boolFromAny(req.queryItems["probe_remote"], defaultValue: false)
+            let kokoroTel = FieldScanKokoroEngine.shared.telemetrySnapshot()
+            var payload: [String: Any] = [
+                "ok": true,
+                "telemetry": localTel,
+                "voice_strategy": "option_a_local_zero_token",
+                "tts_engine": kokoroTel["engine"] ?? "apple_avspeech",
+                "tts": kokoroTel,
+                "local_llama": LlamaServerBridge.shared.currentTelemetrySnapshot(),
+            ]
+            if checkRemote && ((localTel["sync_enabled"] as? Bool) == true) {
+                payload["remote"] = FieldScanCatalogClient.shared.checkAssistantStatus()
+            }
+            sendJSONResponse(on: connection, statusCode: 200, payload: payload)
+            return
+        }
+
+        if req.method == "POST" && path == "/api/assistant/config" {
+            let bodyJSON = parseJSONBody(req.body)
+            let cfg = FieldScanRuntimeConfig.shared
+            if bodyJSON["enabled"] != nil {
+                cfg.cloudAssistantEnabled = boolFromAny(bodyJSON["enabled"], defaultValue: cfg.cloudAssistantEnabled)
+            }
+            if let transport = bodyJSON["transport"] as? String, !transport.isEmpty {
+                cfg.cloudAssistantTransport = transport
+            }
+            if let provider = bodyJSON["bedrock_provider"] as? String, !provider.isEmpty {
+                cfg.directBedrockProvider = provider
+            }
+            if let region = bodyJSON["bedrock_region"] as? String, !region.isEmpty {
+                cfg.directBedrockRegion = region
+            }
+            if let fastMod = bodyJSON["fast_model"] as? String, !fastMod.isEmpty {
+                cfg.directBedrockFastModel = fastMod
+            }
+            if bodyJSON["frontier_model"] != nil {
+                cfg.directBedrockFrontierModel = (bodyJSON["frontier_model"] as? String) ?? ""
+            }
+            if let rawBedrockTok = bodyJSON["bedrock_token"] as? String {
+                let cleaned = rawBedrockTok.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleaned.isEmpty {
+                    FieldScanCatalogClient.shared.configureDirectBedrockToken(cleaned, persistInKeychain: true)
+                    // Automatically default to direct_bedrock when user saves a Bedrock token directly on iPad
+                    if (bodyJSON["transport"] as? String)?.isEmpty != false {
+                        cfg.cloudAssistantTransport = "direct_bedrock"
+                    }
+                }
+            }
+            if boolFromAny(bodyJSON["clear_bedrock_token"], defaultValue: false) {
+                FieldScanCatalogClient.shared.configureDirectBedrockToken(nil, persistInKeychain: true)
+            }
+            if let tier = bodyJSON["tier"] as? String, !tier.isEmpty {
+                cfg.cloudAssistantTier = tier
+            }
+            if bodyJSON["streaming"] != nil {
+                cfg.cloudAssistantStreamingEnabled = boolFromAny(bodyJSON["streaming"], defaultValue: true)
+            }
+            // Only auto-enable Cloud Catalog Sync when using cloud_proxy transport (direct_bedrock needs ZERO Cloud server config)
+            if cfg.cloudAssistantEnabled && cfg.cloudAssistantTransport == "cloud_proxy" && boolFromAny(bodyJSON["auto_enable_sync"], defaultValue: true) {
+                _ = try? FieldScanCatalogClient.shared.setSyncEnabled(true)
+                cfg.cloudCatalogSyncEnabled = true
+            }
+            if !cfg.shouldLaunchLocalLlamaInProcess {
+                LlamaServerBridge.shared.terminateEmbeddedLlamaIfRunning(reason: "Hybrid Cloud AI active (Metal GPU offloaded for 60 FPS Three.js)")
+            }
+            sendJSONResponse(on: connection, statusCode: 200, payload: [
+                "ok": true,
+                "telemetry": FieldScanCatalogClient.shared.getAssistantTelemetry(),
+                "voice_strategy": "option_a_local_zero_token",
+                "local_llama_offloaded": !cfg.shouldLaunchLocalLlamaInProcess,
+            ])
+            return
+        }
+
+        if req.method == "POST" && path == "/api/assistant/test" {
+            let cfg = FieldScanRuntimeConfig.shared
+            let wasEnabled = cfg.cloudAssistantEnabled
+            if !wasEnabled && cfg.cloudAssistantTransport == "direct_bedrock" && FieldScanCatalogClient.shared.hasDirectBedrockToken() {
+                cfg.cloudAssistantEnabled = true
+            }
+            do {
+                let res = try FieldScanCatalogClient.shared.streamCloudAssistant(
+                    systemPrompt: "You are FieldScan AI. Reply in one short English sentence confirming Amazon Bedrock connectivity.",
+                    cachedContext: nil,
+                    history: [],
+                    userText: "Connection check: confirm model ready for TZ THT-02 field support.",
+                    tier: "fast",
+                    maxTokens: 64,
+                    temperature: 0.1,
+                    onClause: nil
+                )
+                if let replyStr = res["reply_text"] as? String, !replyStr.isEmpty {
+                    _ = synthesizeSpeechB64("Amazon Bedrock Claude Haiku 5.5 connected and ready.", speakOnDevice: true, language: "en")
+                }
+                sendJSONResponse(on: connection, statusCode: 200, payload: [
+                    "ok": true,
+                    "reply_text": res["reply_text"] ?? "",
+                    "model": res["model"] ?? "",
+                    "provider": res["provider"] ?? "",
+                    "latency_ms": res["latency_ms"] ?? 0,
+                    "usage": res["usage"] ?? NSNull(),
+                    "cached_tokens": res["cached_tokens"] ?? 0,
+                    "telemetry": FieldScanCatalogClient.shared.getAssistantTelemetry(),
+                ])
+            } catch let cerr as FieldScanCatalogError {
+                sendJSONResponse(on: connection, statusCode: cerr.statusCode, payload: [
+                    "ok": false,
+                    "error_code": cerr.code,
+                    "message": cerr.message,
+                    "telemetry": FieldScanCatalogClient.shared.getAssistantTelemetry(),
+                ])
+            } catch {
+                sendJSONResponse(on: connection, statusCode: 500, payload: [
+                    "ok": false,
+                    "error_code": "BEDROCK_TEST_FAILED",
+                    "message": error.localizedDescription,
+                ])
+            }
+            return
+        }
+
         // 16b. Signed Cloud & Installed Catalog Routes (`/api/catalog/...`, `/api/export/dxf|stl`)
         if path.hasPrefix("/api/catalog/") || path == "/api/export/dxf" || path == "/api/export/stl" {
             handleCatalogOrCADExportRoute(req, on: connection)
@@ -1515,7 +1696,9 @@ public final class StandaloneFieldScanServer: NSObject, AVSpeechSynthesizerDeleg
                 connection.cancel()
                 return
             }
-            self.nwSocketQueue.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+            let th = ProcessInfo.processInfo.thermalState
+            let nextDelay: TimeInterval = (th == .serious || th == .critical) ? 0.14 : (th == .fair ? 0.10 : 0.066)
+            self.nwSocketQueue.asyncAfter(deadline: .now() + nextDelay) { [weak self] in
                 self?.pumpNextMJPEGFrame(on: connection, raw: raw)
             }
         })
@@ -1665,7 +1848,7 @@ public final class StandaloneFieldScanServer: NSObject, AVSpeechSynthesizerDeleg
 
         FieldScanSessionEngine.shared.notifyCameraSourceChanged(cameraSourceLabel)
         if mode == "ipad_camera" || mode == "usb" || mode == "uvc" {
-            NativeCameraBridge.shared.startCapture(preferredSource: "back", targetFPS: 24, completion: nil)
+            NativeCameraBridge.shared.startCapture(preferredSource: "back", targetFPS: 15, completion: nil)
         }
         renderQueue.async { [weak self] in
             self?.renderWorkbenchOrCameraStep()
@@ -1688,15 +1871,21 @@ public final class StandaloneFieldScanServer: NSObject, AVSpeechSynthesizerDeleg
 
     public func ingestLiveCameraFrame(jpegData: Data, width: Int, height: Int, sourceLabel: String) {
         guard !jpegData.isEmpty else { return }
+        let now = ProcessInfo.processInfo.systemUptime
         stateLock.lock()
         liveCameraJpeg = jpegData
-        lastLiveCameraTimestamp = ProcessInfo.processInfo.systemUptime
+        lastLiveCameraTimestamp = now
         liveCameraWidth = max(320, width)
         liveCameraHeight = max(240, height)
         cameraSourceLabel = sourceLabel
+        let shouldIngestSession = (now - lastSessionFrameIngestUptime) >= 0.50
+        if shouldIngestSession {
+            lastSessionFrameIngestUptime = now
+        }
         stateLock.unlock()
 
-        if let activeSid = FieldScanSessionEngine.shared.currentActiveSessionId {
+        // Throttle session SHA-256 + SQLite auto-evidence check to 2 Hz (was 20 Hz -> 90% less CPU/flash WAL wear)
+        if shouldIngestSession, let activeSid = FieldScanSessionEngine.shared.currentActiveSessionId {
             let vTel = getVideoTelemetry()
             _ = try? FieldScanSessionEngine.shared.ingestCameraFrameForSession(
                 sessionId: activeSid,
@@ -1715,16 +1904,249 @@ public final class StandaloneFieldScanServer: NSObject, AVSpeechSynthesizerDeleg
     }
 
     public func getLatestJpeg() -> Data {
+        #if canImport(UIKit)
+        let now = ProcessInfo.processInfo.systemUptime
+        stateLock.lock()
+        let overlay = latestLazyOverlay
+        let rawCopy = latestRawJpeg
+        let cachedHud = latestHudJpeg
+        let hudAge = now - lastHudRenderUptime
+        let hudSeq = lastHudRenderSeq
+        stateLock.unlock()
+
+        if let ov = overlay, ov.useLiveCamera {
+            if hudSeq == ov.seq && hudAge < 0.15 && !cachedHud.isEmpty {
+                return cachedHud
+            }
+            if let rendered = renderLazyHudJpeg(rawJpeg: rawCopy, overlay: ov) {
+                stateLock.lock()
+                latestHudJpeg = rendered
+                lastHudRenderUptime = now
+                lastHudRenderSeq = ov.seq
+                stateLock.unlock()
+                return rendered
+            }
+            return rawCopy
+        }
+        return cachedHud
+        #else
         stateLock.lock()
         defer { stateLock.unlock() }
         return latestHudJpeg
+        #endif
     }
 
     public func getDipFocusJpeg() -> Data {
+        #if canImport(UIKit)
+        let now = ProcessInfo.processInfo.systemUptime
+        stateLock.lock()
+        let overlay = latestLazyOverlay
+        let rawCopy = latestRawJpeg
+        let cachedDip = latestDipCropJpeg
+        let dipAge = now - lastDipRenderUptime
+        let dipSeq = lastDipRenderSeq
+        stateLock.unlock()
+
+        if let ov = overlay {
+            if dipSeq == ov.seq && dipAge < 0.15 && !cachedDip.isEmpty {
+                return cachedDip
+            }
+            if let rendered = renderLazyDipCropJpeg(rawJpeg: rawCopy, overlay: ov) {
+                stateLock.lock()
+                latestDipCropJpeg = rendered
+                lastDipRenderUptime = now
+                lastDipRenderSeq = ov.seq
+                stateLock.unlock()
+                return rendered
+            }
+        }
+        return cachedDip
+        #else
         stateLock.lock()
         defer { stateLock.unlock() }
         return latestDipCropJpeg
+        #endif
     }
+
+    #if canImport(UIKit)
+    private func renderLazyHudJpeg(rawJpeg: Data, overlay: LazyCameraOverlayState) -> Data? {
+        guard let baseImg = UIImage(data: rawJpeg) else { return nil }
+        let width = 960
+        let height = 540
+        let size = CGSize(width: width, height: height)
+        let format = UIGraphicsImageRendererFormat.default()
+        format.scale = 1.0
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: size, format: format)
+        let hudImg = renderer.image { ctx in
+            let cg = ctx.cgContext
+            baseImg.draw(in: CGRect(origin: .zero, size: size))
+            drawHudOverlay(cg: cg, width: width, overlay: overlay)
+        }
+        return hudImg.jpegData(compressionQuality: 0.84)
+    }
+
+    private func drawHudOverlay(cg: CGContext, width: Int, overlay: LazyCameraOverlayState) {
+        if overlay.sensorDetected {
+            let hudColor = overlay.mbHealthy
+                ? UIColor(red: 0.20, green: 0.83, blue: 0.60, alpha: 0.95)
+                : UIColor(red: 0.22, green: 0.74, blue: 0.97, alpha: 0.95)
+
+            cg.setStrokeColor(hudColor.cgColor)
+            cg.setLineWidth(2.0)
+            cg.beginPath()
+            for (idx, pt) in overlay.quadPts.enumerated() {
+                let p = CGPoint(x: pt[0], y: pt[1])
+                if idx == 0 { cg.move(to: p) } else { cg.addLine(to: p) }
+            }
+            cg.closePath()
+            cg.strokePath()
+
+            let gPt = CGPoint(x: overlay.glandPt[0], y: overlay.glandPt[1])
+            let tPt = CGPoint(x: overlay.tipPt[0], y: overlay.tipPt[1])
+            cg.setStrokeColor(UIColor(red: 0.49, green: 0.83, blue: 0.99, alpha: 0.75).cgColor)
+            cg.setLineWidth(1.2)
+            cg.move(to: gPt)
+            cg.addLine(to: tPt)
+            cg.strokePath()
+
+            let axDx = tPt.x - gPt.x
+            let axDy = tPt.y - gPt.y
+            let axLen = max(1.0, hypot(axDx, axDy))
+            let nx = -axDy / axLen
+            let ny = axDx / axLen
+            for frac in [0.0, 0.16, 0.37, 0.50, 0.69, 0.77, 1.0] as [CGFloat] {
+                let tx = gPt.x + axDx * frac
+                let ty = gPt.y + axDy * frac
+                cg.move(to: CGPoint(x: tx - nx * 6, y: ty - ny * 6))
+                cg.addLine(to: CGPoint(x: tx + nx * 6, y: ty + ny * 6))
+            }
+            cg.strokePath()
+
+            if overlay.anomalyDetected, let aPt = overlay.anomalyPt {
+                let alertColor = overlay.isPcbOpen
+                    ? UIColor(red: 0.96, green: 0.62, blue: 0.04, alpha: 0.98)
+                    : UIColor(red: 0.94, green: 0.27, blue: 0.27, alpha: 0.98)
+                cg.setStrokeColor(alertColor.cgColor)
+                cg.setLineWidth(2.4)
+                let r: CGFloat = 22.0
+                cg.strokeEllipse(in: CGRect(x: CGFloat(aPt[0]) - r, y: CGFloat(aPt[1]) - r, width: r * 2, height: r * 2))
+            }
+        }
+
+        cg.setFillColor(UIColor(red: 0.04, green: 0.07, blue: 0.12, alpha: 0.84).cgColor)
+        cg.fill(CGRect(x: 0, y: 0, width: width, height: 32))
+        let hudAttrs: [NSAttributedString.Key: Any] = [
+            .font: UIFont.monospacedSystemFont(ofSize: 11, weight: .bold),
+            .foregroundColor: UIColor(red: 0.92, green: 0.96, blue: 1.0, alpha: 1.0),
+        ]
+        let headerStr: String
+        if overlay.isHardwareCameraMode && !overlay.sensorDetected {
+            headerStr = String(
+                format: "FIELDSCAN LIVE CAMERA (%@) · AIM LENS AT TZ THT-02 SENSOR · FRAME #%d",
+                NativeCameraBridge.shared.activeDeviceName.uppercased(),
+                overlay.seq
+            )
+        } else {
+            headerStr = String(
+                format: "FIELDSCAN OPTICAL HUD · TZ THT-02 (140.0x16.0 MM) · ANGLE %+.1f° · SLAVE #%02d · FRAME #%d",
+                overlay.angleDeg,
+                overlay.slaveId,
+                overlay.seq
+            )
+        }
+        NSString(string: headerStr).draw(at: CGPoint(x: 12, y: 8), withAttributes: hudAttrs)
+    }
+
+    private func renderLazyDipCropJpeg(rawJpeg: Data, overlay: LazyCameraOverlayState) -> Data? {
+        let width = 960
+        let height = 540
+        let dipSize = CGSize(width: 360, height: 220)
+        let format = UIGraphicsImageRendererFormat.default()
+        format.scale = 1.0
+        format.opaque = true
+        let dipRenderer = UIGraphicsImageRenderer(size: dipSize, format: format)
+        let camUIImage = overlay.useLiveCamera ? UIImage(data: rawJpeg) : nil
+        let dipImg = dipRenderer.image { ctx in
+            let cg = ctx.cgContext
+            cg.setFillColor(UIColor(red: 0.05, green: 0.10, blue: 0.18, alpha: 1.0).cgColor)
+            cg.fill(CGRect(origin: .zero, size: dipSize))
+
+            let titleAttrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.monospacedSystemFont(ofSize: 10.5, weight: .bold),
+                .foregroundColor: UIColor(red: 0.22, green: 0.74, blue: 0.97, alpha: 1.0),
+            ]
+            let weightAttrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.monospacedSystemFont(ofSize: 8.5, weight: .semibold),
+                .foregroundColor: UIColor(red: 0.75, green: 0.90, blue: 1.0, alpha: 1.0),
+            ]
+            let binStr = overlay.dipBits.map(String.init).joined()
+
+            if overlay.useLiveCamera, let camImg = camUIImage {
+                let srcW = max(1.0, camImg.size.width)
+                let srcH = max(1.0, camImg.size.height)
+                let targetOutX = overlay.hasDipFocusPoint ? CGFloat(overlay.dipCenterPt[0]) : (CGFloat(overlay.dipCenterPt[0]) * 0.45 + overlay.cx * 0.55)
+                let targetOutY = overlay.hasDipFocusPoint ? CGFloat(overlay.dipCenterPt[1]) : (CGFloat(overlay.dipCenterPt[1]) * 0.45 + overlay.cy * 0.55)
+                let focusX = targetOutX / CGFloat(width) * srcW
+                let focusY = targetOutY / CGFloat(height) * srcH
+                let cropW = max(90.0, srcW / 3.3)
+                let cropH = max(55.0, srcH / 3.3)
+                let cropX = max(0.0, min(srcW - cropW, focusX - cropW * 0.5))
+                let cropY = max(0.0, min(srcH - cropH, focusY - cropH * 0.5))
+
+                cg.saveGState()
+                cg.scaleBy(x: dipSize.width / cropW, y: dipSize.height / cropH)
+                camImg.draw(in: CGRect(x: -cropX, y: -cropY, width: srcW, height: srcH))
+                cg.restoreGState()
+
+                cg.setFillColor(UIColor(red: 0.03, green: 0.07, blue: 0.14, alpha: 0.82).cgColor)
+                cg.fill(CGRect(x: 0, y: 0, width: dipSize.width, height: 26))
+                cg.fill(CGRect(x: 0, y: dipSize.height - 24, width: dipSize.width, height: 24))
+                cg.setStrokeColor(UIColor(red: 0.22, green: 0.74, blue: 0.97, alpha: 0.95).cgColor)
+                cg.setLineWidth(2.0)
+                cg.stroke(CGRect(x: 2, y: 2, width: dipSize.width - 4, height: dipSize.height - 4))
+                let midX = dipSize.width * 0.5
+                let midY = dipSize.height * 0.5
+                cg.setStrokeColor(UIColor(red: 0.20, green: 0.92, blue: 0.55, alpha: 0.78).cgColor)
+                cg.setLineWidth(1.2)
+                cg.stroke(CGRect(x: midX - 64, y: midY - 28, width: 128, height: 56))
+                NSString(string: "LIVE MACRO (3.3x) · SLAVE #\(overlay.slaveId) (\(binStr))").draw(at: CGPoint(x: 10, y: 6), withAttributes: titleAttrs)
+                NSString(string: String(format: "OPTICAL LOCK (%.0f, %.0f) · ANGLE %+.1f° · PAGE 5", overlay.cx, overlay.cy, overlay.angleDeg)).draw(at: CGPoint(x: 10, y: dipSize.height - 17), withAttributes: weightAttrs)
+            } else {
+                let pcbRect = CGRect(x: 18, y: 34, width: 324, height: 150)
+                cg.setFillColor(UIColor(red: 0.06, green: 0.35, blue: 0.64, alpha: 1.0).cgColor)
+                cg.fill(pcbRect)
+                cg.setStrokeColor(UIColor(red: 0.22, green: 0.74, blue: 0.97, alpha: 1.0).cgColor)
+                cg.setLineWidth(2.0)
+                cg.stroke(pcbRect)
+                let swRect = CGRect(x: 42, y: 58, width: 276, height: 96)
+                cg.setFillColor(UIColor(red: 0.75, green: 0.14, blue: 0.21, alpha: 1.0).cgColor)
+                cg.fill(swRect)
+                cg.setStrokeColor(UIColor(white: 0.95, alpha: 0.8).cgColor)
+                cg.setLineWidth(1.2)
+                cg.stroke(swRect)
+                let smallAttrs: [NSAttributedString.Key: Any] = [
+                    .font: UIFont.monospacedSystemFont(ofSize: 9.5, weight: .bold),
+                    .foregroundColor: UIColor.white,
+                ]
+                for i in 0..<8 {
+                    let x = CGFloat(54 + i * 32)
+                    let isOn = overlay.dipBits[i] == 1
+                    cg.setFillColor(UIColor(red: 0.16, green: 0.07, blue: 0.09, alpha: 1.0).cgColor)
+                    cg.fill(CGRect(x: x, y: 74, width: 20, height: 64))
+                    let knobY: CGFloat = isOn ? 77.0 : 107.0
+                    cg.setFillColor(isOn ? UIColor(red: 0.20, green: 0.92, blue: 0.55, alpha: 1.0).cgColor : UIColor(white: 0.95, alpha: 1.0).cgColor)
+                    cg.fill(CGRect(x: x + 2, y: knobY, width: 16, height: 26))
+                    NSString(string: "\(i + 1)").draw(at: CGPoint(x: x + 6, y: 59), withAttributes: smallAttrs)
+                    NSString(string: "\(Self.dipWeights[i])").draw(at: CGPoint(x: x + 1, y: 140), withAttributes: weightAttrs)
+                }
+                NSString(string: "SW1 DIP-8 MACRO (3.3x) · SLAVE #\(overlay.slaveId) (\(binStr))").draw(at: CGPoint(x: 18, y: 10), withAttributes: titleAttrs)
+                NSString(string: "ON ↑ (WEIGHTS 128..1) · MANUAL V1.1 PAGE 5").draw(at: CGPoint(x: 18, y: 194), withAttributes: weightAttrs)
+            }
+        }
+        return dipImg.jpegData(compressionQuality: 0.84)
+    }
+    #endif
 
     public func getVideoTelemetry() -> [String: Any] {
         stateLock.lock()
@@ -1771,7 +2193,11 @@ public final class StandaloneFieldScanServer: NSObject, AVSpeechSynthesizerDeleg
         let seq = frameSequence
         let mode = activeCameraMode
         let liveJpeg = liveCameraJpeg
-        let liveAge = nowUptime - lastLiveCameraTimestamp
+        let liveCamTs = lastLiveCameraTimestamp
+        let liveAge = nowUptime - liveCamTs
+        let prevAnalyzedTs = lastAnalyzedCameraTimestamp
+        let prevAnalysisUp = lastLiveAnalysisUptime
+        let prevCachedAnalysis = cachedLiveAnalysis
         let customJpeg = customUploadedJpeg
         let slaveId = targetSlaveId
         let mbHealthy = lastModbusHealthy
@@ -1780,7 +2206,7 @@ public final class StandaloneFieldScanServer: NSObject, AVSpeechSynthesizerDeleg
         let dipBits = Self.addressToDipBits(slaveId)
         let isHardwareCameraMode = (mode == "ipad_camera" || mode == "usb" || mode == "uvc" || mode == "auto")
         if isHardwareCameraMode && !NativeCameraBridge.shared.isRunning {
-            NativeCameraBridge.shared.startCapture(preferredSource: "back", targetFPS: 24, completion: nil)
+            NativeCameraBridge.shared.startCapture(preferredSource: "back", targetFPS: 15, completion: nil)
         }
         let useLiveCamera = isHardwareCameraMode && (liveJpeg != nil) && (liveAge < 4.0)
 
@@ -1792,22 +2218,26 @@ public final class StandaloneFieldScanServer: NSObject, AVSpeechSynthesizerDeleg
         format.scale = 1.0
         format.opaque = true
 
-        var decodedLiveUIImage: UIImage?
-        var liveAnalysis: FieldScanLiveVisionResult?
-        if useLiveCamera, let liveData = liveJpeg, let camUIImage = UIImage(data: liveData) {
-            decodedLiveUIImage = camUIImage
-            if let cgImg = camUIImage.cgImage {
-                let fresh = FieldScanVisionDetector.shared.analyzeCGImage(
-                    cgImg,
-                    outputWidth: width,
-                    outputHeight: height
-                )
-                stateLock.lock()
-                cachedLiveAnalysis = fresh
-                lastLiveAnalysisSeq = seq
-                stateLock.unlock()
-                liveAnalysis = fresh
-            }
+        // Thermal-aware CV throttle: ~6.5 Hz nominal, ~4 Hz fair, ~2.5 Hz serious/critical, ONLY on fresh camera frames
+        let thState = ProcessInfo.processInfo.thermalState
+        let minCvInterval: TimeInterval = (thState == .serious || thState == .critical) ? 0.40 : (thState == .fair ? 0.25 : 0.15)
+        var liveAnalysis: FieldScanLiveVisionResult? = useLiveCamera ? prevCachedAnalysis : nil
+        let shouldRunLiveCV = useLiveCamera && (
+            prevCachedAnalysis == nil || (liveCamTs != prevAnalyzedTs && (nowUptime - prevAnalysisUp) >= minCvInterval)
+        )
+        if shouldRunLiveCV, let liveData = liveJpeg, let camUIImage = UIImage(data: liveData), let cgImg = camUIImage.cgImage {
+            let fresh = FieldScanVisionDetector.shared.analyzeCGImage(
+                cgImg,
+                outputWidth: width,
+                outputHeight: height
+            )
+            stateLock.lock()
+            cachedLiveAnalysis = fresh
+            lastLiveAnalysisSeq = seq
+            lastLiveAnalysisUptime = nowUptime
+            lastAnalyzedCameraTimestamp = liveCamTs
+            stateLock.unlock()
+            liveAnalysis = fresh
         }
         let sensorDetectedInFrame: Bool = isHardwareCameraMode ? (liveAnalysis?.sensorDetected ?? false) : true
 
@@ -1926,399 +2356,204 @@ public final class StandaloneFieldScanServer: NSObject, AVSpeechSynthesizerDeleg
         }
         stateLock.unlock()
 
-        // 1. Render Raw Workbench / Live Camera Image (960x540)
-        let rawRenderer = UIGraphicsImageRenderer(size: size, format: format)
-        let rawUIImage = rawRenderer.image { ctx in
-            let cg = ctx.cgContext
+        let overlaySnapshot = LazyCameraOverlayState(
+            seq: seq,
+            useLiveCamera: useLiveCamera,
+            isHardwareCameraMode: isHardwareCameraMode,
+            sensorDetected: sensorDetectedInFrame,
+            mbHealthy: mbHealthy,
+            angleDeg: angleDeg,
+            cx: cx,
+            cy: cy,
+            slaveId: slaveId,
+            dipBits: dipBits,
+            quadPts: quadPts,
+            glandPt: glandPt,
+            tipPt: tipPt,
+            dipCenterPt: dipCenterPt,
+            hasDipFocusPoint: liveAnalysis?.dipFocusPoint != nil,
+            anomalyDetected: anomalyDetected,
+            isPcbOpen: isPcbOpen,
+            anomalyPt: anomalyPt
+        )
 
-            if useLiveCamera, let camImg = decodedLiveUIImage {
-                camImg.draw(in: CGRect(origin: .zero, size: size))
-            } else if isHardwareCameraMode {
-                cg.setFillColor(UIColor(red: 0.05, green: 0.08, blue: 0.12, alpha: 1.0).cgColor)
-                cg.fill(CGRect(origin: .zero, size: size))
-                let waitAttrs: [NSAttributedString.Key: Any] = [
-                    .font: UIFont.monospacedSystemFont(ofSize: 15, weight: .bold),
-                    .foregroundColor: UIColor(red: 0.35, green: 0.82, blue: 0.98, alpha: 1.0),
-                ]
-                NSString(string: "OPENING IPAD AIR M4 CAMERA (AVFOUNDATION 30 FPS)...").draw(
-                    at: CGPoint(x: 215, y: 258),
-                    withAttributes: waitAttrs
-                )
-            } else if mode == "custom", let custData = customJpeg, let custImg = UIImage(data: custData) {
-                custImg.draw(in: CGRect(origin: .zero, size: size))
-            } else {
-                // Draw ESD Inspection Mat
-                if let matImg = cachedEsdMatImage {
-                    matImg.draw(in: CGRect(origin: .zero, size: size))
-                } else {
-                    cg.setFillColor(UIColor(red: 0.12, green: 0.13, blue: 0.14, alpha: 1.0).cgColor)
+        // Thermal zero-waste fast path: in live camera mode, pass through the AVFoundation JPEG directly
+        // with ZERO wasted UIGraphicsImageRenderer / JPEG re-encoding passes; HUD & 3.3x DIP crops render lazily on demand.
+        let rawData: Data
+        var hudDataOpt: Data? = nil
+        if useLiveCamera, let directLive = liveJpeg {
+            rawData = directLive
+        } else {
+            // Simulator or custom uploaded image: render synthetic ESD workbench + HUD
+            let rawRenderer = UIGraphicsImageRenderer(size: size, format: format)
+            let rawUIImage = rawRenderer.image { ctx in
+                let cg = ctx.cgContext
+
+                if isHardwareCameraMode {
+                    cg.setFillColor(UIColor(red: 0.05, green: 0.08, blue: 0.12, alpha: 1.0).cgColor)
                     cg.fill(CGRect(origin: .zero, size: size))
-                }
-
-                cg.saveGState()
-                cg.translateBy(x: cx, y: cy)
-                cg.rotate(by: angleRad)
-
-                // Soft drop shadow on ESD mat
-                cg.setFillColor(UIColor(white: 0.0, alpha: 0.45).cgColor)
-                let shadowPath = UIBezierPath(
-                    roundedRect: CGRect(x: -probeHalfLen + 6, y: -probeHalfRad + 8, width: probeLen, height: probeHalfRad * 2.0),
-                    cornerRadius: 14
-                )
-                cg.addPath(shadowPath.cgPath)
-                cg.fillPath()
-
-                // Draw underlying manual photograph crop from page_9.png or page_5.png
-                if isPcbOpen, let openImg = cachedOpenProbeImage {
-                    openImg.draw(in: CGRect(x: -probeHalfLen, y: -probeHalfRad, width: probeLen, height: probeHalfRad * 2.0), blendMode: .normal, alpha: 0.42)
-                } else if let closedImg = cachedClosedProbeImage {
-                    closedImg.draw(in: CGRect(x: -probeHalfLen, y: -probeHalfRad, width: probeLen, height: probeHalfRad * 2.0), blendMode: .normal, alpha: 0.42)
-                }
-
-                // Draw crisp 140x16mm TZ THT-02 physical assembly over manual sprite
-                // Black 4-wire shielded lead cable on left (-320 .. -238)
-                cg.setFillColor(UIColor(red: 0.11, green: 0.12, blue: 0.14, alpha: 1.0).cgColor)
-                cg.fill(CGRect(x: -320, y: -9, width: 84, height: 18))
-
-                // Waterproof dome cable gland (-238 .. -184)
-                cg.setFillColor(UIColor(red: 0.52, green: 0.56, blue: 0.61, alpha: 1.0).cgColor)
-                let glandPath = UIBezierPath(roundedRect: CGRect(x: -238, y: -22, width: 54, height: 44), cornerRadius: 8)
-                cg.addPath(glandPath.cgPath)
-                cg.fillPath()
-
-                // Lower RS-485 Polymer Barrel (-184 .. +12)
-                cg.setFillColor(UIColor(red: 0.76, green: 0.79, blue: 0.83, alpha: 1.0).cgColor)
-                cg.fill(CGRect(x: -184, y: -26, width: 196, height: 52))
-                // Cylindrical specular highlight bar
-                cg.setFillColor(UIColor(white: 0.94, alpha: 0.55).cgColor)
-                cg.fill(CGRect(x: -182, y: -15, width: 192, height: 10))
-
-                // Snap-on mounting flange ears (-24 .. +24)
-                cg.setFillColor(UIColor(red: 0.64, green: 0.68, blue: 0.73, alpha: 1.0).cgColor)
-                cg.fill(CGRect(x: -22, y: -38, width: 44, height: 76))
-
-                if isPcbOpen {
-                    // Exposed M14 central threads (+12 .. +28)
-                    cg.setFillColor(UIColor(red: 0.55, green: 0.59, blue: 0.64, alpha: 1.0).cgColor)
-                    cg.fill(CGRect(x: 12, y: -22, width: 16, height: 44))
-
-                    // Exposed Teal/Blue Internal DIP-8 PCB (+26 .. +112)
-                    cg.setFillColor(UIColor(red: 0.05, green: 0.36, blue: 0.65, alpha: 1.0).cgColor)
-                    cg.fill(CGRect(x: 26, y: -20, width: 86, height: 40))
-                    cg.setStrokeColor(UIColor(red: 0.22, green: 0.74, blue: 0.97, alpha: 1.0).cgColor)
-                    cg.setLineWidth(1.5)
-                    cg.stroke(CGRect(x: 26, y: -20, width: 86, height: 40))
-
-                    // Red SW1 DIP-8 Switch Housing (+36 .. +102)
-                    cg.setFillColor(UIColor(red: 0.76, green: 0.14, blue: 0.22, alpha: 1.0).cgColor)
-                    cg.fill(CGRect(x: 35, y: -13, width: 66, height: 26))
-
-                    // 8 White DIP-8 Rockers reflecting live `dipBits`
-                    for pinIdx in 0..<8 {
-                        let px = CGFloat(38 + pinIdx * 8)
-                        let bitOn = dipBits[pinIdx] == 1
-                        cg.setFillColor(UIColor(red: 0.18, green: 0.08, blue: 0.10, alpha: 1.0).cgColor)
-                        cg.fill(CGRect(x: px, y: -10, width: 5.5, height: 20))
-                        cg.setFillColor(UIColor.white.cgColor)
-                        let ky: CGFloat = bitOn ? -9.0 : 1.0
-                        cg.fill(CGRect(x: px + 0.5, y: ky, width: 4.5, height: 8.0))
-                    }
-
-                    // Slid-back Upper Polymer Barrel & Strainer (+112 .. +268)
-                    cg.setFillColor(UIColor(red: 0.76, green: 0.79, blue: 0.83, alpha: 1.0).cgColor)
-                    cg.fill(CGRect(x: 112, y: -26, width: 68, height: 52))
-                } else {
-                    // Closed Upper Polymer Barrel (+12 .. +180)
-                    cg.setFillColor(UIColor(red: 0.76, green: 0.79, blue: 0.83, alpha: 1.0).cgColor)
-                    cg.fill(CGRect(x: 12, y: -26, width: 168, height: 52))
-                    cg.setFillColor(UIColor(white: 0.94, alpha: 0.55).cgColor)
-                    cg.fill(CGRect(x: 14, y: -15, width: 164, height: 10))
-                }
-
-                // Upper Black Elastomer O-Ring Seal (+180 .. +194)
-                cg.setFillColor(UIColor(red: 0.10, green: 0.12, blue: 0.15, alpha: 1.0).cgColor)
-                cg.fill(CGRect(x: 180, y: -27, width: 14, height: 54))
-
-                // Slotted Stainless Steel SHT30 Strainer Head (+194 .. +268)
-                cg.setFillColor(UIColor(red: 0.72, green: 0.77, blue: 0.82, alpha: 1.0).cgColor)
-                let strainerPath = UIBezierPath(roundedRect: CGRect(x: 194, y: -26, width: 74, height: 52), cornerRadius: 10)
-                cg.addPath(strainerPath.cgPath)
-                cg.fillPath()
-
-                // 4 Axial Strainer Ventilation Slots
-                cg.setFillColor(UIColor(red: 0.32, green: 0.37, blue: 0.43, alpha: 1.0).cgColor)
-                for sy in [-16.0, -6.0, 4.0, 14.0] as [CGFloat] {
-                    cg.fill(CGRect(x: 204, y: sy, width: 50, height: 4))
-                }
-
-                // Red Anomaly Patch for `sim_strainer_patch`
-                if isStrainerFault {
-                    let patchRect = CGRect(x: 198, y: -25, width: 62, height: 50)
-                    cg.setFillColor(UIColor(red: 0.92, green: 0.22, blue: 0.12, alpha: 0.90).cgColor)
-                    cg.fill(patchRect)
-                    cg.setStrokeColor(UIColor(red: 1.0, green: 0.88, blue: 0.18, alpha: 1.0).cgColor)
-                    cg.setLineWidth(3.0)
-                    cg.move(to: CGPoint(x: patchRect.minX + 5, y: patchRect.minY + 5))
-                    cg.addLine(to: CGPoint(x: patchRect.maxX - 5, y: patchRect.maxY - 5))
-                    cg.move(to: CGPoint(x: patchRect.minX + 5, y: patchRect.maxY - 5))
-                    cg.addLine(to: CGPoint(x: patchRect.maxX - 5, y: patchRect.minY + 5))
-                    cg.strokePath()
-                }
-
-                // Red Anomaly Band & Frayed Leads for `sim_gland_fault`
-                if isGlandFault {
-                    let glandFaultRect = CGRect(x: -236, y: -22, width: 50, height: 44)
-                    cg.setFillColor(UIColor(red: 0.94, green: 0.25, blue: 0.10, alpha: 0.90).cgColor)
-                    cg.fill(glandFaultRect)
-                    cg.setStrokeColor(UIColor(red: 1.0, green: 0.85, blue: 0.15, alpha: 1.0).cgColor)
-                    cg.setLineWidth(2.8)
-                    cg.move(to: CGPoint(x: -255, y: -6))
-                    cg.addLine(to: CGPoint(x: -232, y: -16))
-                    cg.move(to: CGPoint(x: -255, y: 6))
-                    cg.addLine(to: CGPoint(x: -232, y: 16))
-                    cg.strokePath()
-                }
-
-                // Barrel Markings ("TZ THT-02 RS-485")
-                let markAttrs: [NSAttributedString.Key: Any] = [
-                    .font: UIFont.monospacedSystemFont(ofSize: 11, weight: .bold),
-                    .foregroundColor: UIColor(red: 0.22, green: 0.27, blue: 0.33, alpha: 0.90),
-                ]
-                NSString(string: "TZ THT-02  RS-485 · SHT30").draw(at: CGPoint(x: -168, y: -6), withAttributes: markAttrs)
-
-                cg.restoreGState()
-
-                // Masked Operator Hand & Precision Screwdriver Overlay (`sim_hand_screwdriver`)
-                if isHandScrewdriver {
-                    let tip = CGPoint(x: toolTipPt[0], y: toolTipPt[1])
-                    let shaftEnd = CGPoint(x: toolBasePt[0], y: toolBasePt[1])
-                    let handleEnd = CGPoint(x: toolBasePt[0] + 72, y: toolBasePt[1] + 88)
-
-                    // Chrome screwdriver shaft
-                    cg.setStrokeColor(UIColor(red: 0.85, green: 0.88, blue: 0.92, alpha: 1.0).cgColor)
-                    cg.setLineWidth(5.0)
-                    cg.move(to: tip)
-                    cg.addLine(to: shaftEnd)
-                    cg.strokePath()
-
-                    // Insulated crimson screwdriver handle
-                    cg.setStrokeColor(UIColor(red: 0.89, green: 0.15, blue: 0.12, alpha: 1.0).cgColor)
-                    cg.setLineWidth(20.0)
-                    cg.setLineCap(.round)
-                    cg.move(to: shaftEnd)
-                    cg.addLine(to: handleEnd)
-                    cg.strokePath()
-
-                    // Operator hand polygon
-                    cg.setFillColor(UIColor(red: 0.81, green: 0.62, blue: 0.49, alpha: 0.96).cgColor)
-                    cg.beginPath()
-                    for (idx, pt) in handContourPts.enumerated() {
-                        let p = CGPoint(x: pt[0], y: pt[1])
-                        if idx == 0 { cg.move(to: p) } else { cg.addLine(to: p) }
-                    }
-                    cg.closePath()
-                    cg.fillPath()
-                }
-            }
-        }
-
-        // 2. Render Annotated FieldScan HUD Image (`getLatestJpeg()`)
-        let hudRenderer = UIGraphicsImageRenderer(size: size, format: format)
-        let hudUIImage = hudRenderer.image { ctx in
-            let cg = ctx.cgContext
-            rawUIImage.draw(in: CGRect(origin: .zero, size: size))
-
-            if sensorDetectedInFrame {
-                let hudColor = mbHealthy
-                    ? UIColor(red: 0.20, green: 0.83, blue: 0.60, alpha: 0.95)
-                    : UIColor(red: 0.22, green: 0.74, blue: 0.97, alpha: 0.95)
-
-                // Rotated sensor bounding box
-                cg.setStrokeColor(hudColor.cgColor)
-                cg.setLineWidth(2.0)
-                cg.beginPath()
-                for (idx, pt) in quadPts.enumerated() {
-                    let p = CGPoint(x: pt[0], y: pt[1])
-                    if idx == 0 { cg.move(to: p) } else { cg.addLine(to: p) }
-                }
-                cg.closePath()
-                cg.strokePath()
-
-                // Longitudinal axis (-70 mm .. +70 mm) + 6 zone ticks
-                let gPt = CGPoint(x: glandPt[0], y: glandPt[1])
-                let tPt = CGPoint(x: tipPt[0], y: tipPt[1])
-                cg.setStrokeColor(UIColor(red: 0.49, green: 0.83, blue: 0.99, alpha: 0.75).cgColor)
-                cg.setLineWidth(1.2)
-                cg.move(to: gPt)
-                cg.addLine(to: tPt)
-                cg.strokePath()
-
-                let axDx = tPt.x - gPt.x
-                let axDy = tPt.y - gPt.y
-                let axLen = max(1.0, hypot(axDx, axDy))
-                let nx = -axDy / axLen
-                let ny = axDx / axLen
-                for frac in [0.0, 0.16, 0.37, 0.50, 0.69, 0.77, 1.0] as [CGFloat] {
-                    let tx = gPt.x + axDx * frac
-                    let ty = gPt.y + axDy * frac
-                    cg.move(to: CGPoint(x: tx - nx * 6, y: ty - ny * 6))
-                    cg.addLine(to: CGPoint(x: tx + nx * 6, y: ty + ny * 6))
-                }
-                cg.strokePath()
-
-                // Red/Amber Anomaly Target Reticle
-                if anomalyDetected, let aPt = anomalyPt {
-                    let alertColor = isPcbOpen
-                        ? UIColor(red: 0.96, green: 0.62, blue: 0.04, alpha: 0.98)
-                        : UIColor(red: 0.94, green: 0.27, blue: 0.27, alpha: 0.98)
-                    cg.setStrokeColor(alertColor.cgColor)
-                    cg.setLineWidth(2.4)
-                    let r: CGFloat = 22.0
-                    cg.strokeEllipse(in: CGRect(x: CGFloat(aPt[0]) - r, y: CGFloat(aPt[1]) - r, width: r * 2, height: r * 2))
-                }
-            }
-
-            // Top HUD telemetry bar
-            cg.setFillColor(UIColor(red: 0.04, green: 0.07, blue: 0.12, alpha: 0.84).cgColor)
-            cg.fill(CGRect(x: 0, y: 0, width: width, height: 32))
-            let hudAttrs: [NSAttributedString.Key: Any] = [
-                .font: UIFont.monospacedSystemFont(ofSize: 11, weight: .bold),
-                .foregroundColor: UIColor(red: 0.92, green: 0.96, blue: 1.0, alpha: 1.0),
-            ]
-            let headerStr: String
-            if isHardwareCameraMode && !sensorDetectedInFrame {
-                headerStr = String(
-                    format: "IPAD AIR M4 LIVE CAMERA (%@) · AIM LENS AT TZ THT-02 SENSOR · FRAME #%d",
-                    NativeCameraBridge.shared.activeDeviceName.uppercased(),
-                    seq
-                )
-            } else {
-                headerStr = String(
-                    format: "FIELDSCAN M4 OPTICAL HUD · TZ THT-02 (140.0x16.0 MM) · ANGLE %+.1f° · SLAVE #%02d · FRAME #%d",
-                    angleDeg,
-                    slaveId,
-                    seq
-                )
-            }
-            NSString(string: headerStr).draw(at: CGPoint(x: 12, y: 8), withAttributes: hudAttrs)
-        }
-
-        // 3. Render 3.3x Macro DIP-8 Crop (`getDipFocusJpeg()`, 360x220)
-        let dipSize = CGSize(width: 360, height: 220)
-        let dipRenderer = UIGraphicsImageRenderer(size: dipSize, format: format)
-        let dipUIImage = dipRenderer.image { ctx in
-            let cg = ctx.cgContext
-            cg.setFillColor(UIColor(red: 0.05, green: 0.10, blue: 0.18, alpha: 1.0).cgColor)
-            cg.fill(CGRect(origin: .zero, size: dipSize))
-
-            let titleAttrs: [NSAttributedString.Key: Any] = [
-                .font: UIFont.monospacedSystemFont(ofSize: 10.5, weight: .bold),
-                .foregroundColor: UIColor(red: 0.22, green: 0.74, blue: 0.97, alpha: 1.0),
-            ]
-            let weightAttrs: [NSAttributedString.Key: Any] = [
-                .font: UIFont.monospacedSystemFont(ofSize: 8.5, weight: .semibold),
-                .foregroundColor: UIColor(red: 0.75, green: 0.90, blue: 1.0, alpha: 1.0),
-            ]
-            let binStr = dipBits.map(String.init).joined()
-
-            if useLiveCamera, let camUIImage = decodedLiveUIImage {
-                // Crop & deskew 3.3x macro region directly around the true detected SW1 DIP-8 focus point
-                let srcW = max(1.0, camUIImage.size.width)
-                let srcH = max(1.0, camUIImage.size.height)
-                let targetOutX = liveAnalysis?.dipFocusPoint != nil ? CGFloat(dipCenterPt[0]) : (CGFloat(dipCenterPt[0]) * 0.45 + cx * 0.55)
-                let targetOutY = liveAnalysis?.dipFocusPoint != nil ? CGFloat(dipCenterPt[1]) : (CGFloat(dipCenterPt[1]) * 0.45 + cy * 0.55)
-                let focusX = targetOutX / CGFloat(width) * srcW
-                let focusY = targetOutY / CGFloat(height) * srcH
-                let cropW = max(90.0, srcW / 3.3)
-                let cropH = max(55.0, srcH / 3.3)
-                let cropX = max(0.0, min(srcW - cropW, focusX - cropW * 0.5))
-                let cropY = max(0.0, min(srcH - cropH, focusY - cropH * 0.5))
-
-                cg.saveGState()
-                let scaleX = dipSize.width / cropW
-                let scaleY = dipSize.height / cropH
-                cg.scaleBy(x: scaleX, y: scaleY)
-                camUIImage.draw(in: CGRect(x: -cropX, y: -cropY, width: srcW, height: srcH))
-                cg.restoreGState()
-
-                // Crisp HUD border and live macro telemetry header/footer
-                cg.setFillColor(UIColor(red: 0.03, green: 0.07, blue: 0.14, alpha: 0.82).cgColor)
-                cg.fill(CGRect(x: 0, y: 0, width: dipSize.width, height: 26))
-                cg.fill(CGRect(x: 0, y: dipSize.height - 24, width: dipSize.width, height: 24))
-
-                cg.setStrokeColor(UIColor(red: 0.22, green: 0.74, blue: 0.97, alpha: 0.95).cgColor)
-                cg.setLineWidth(2.0)
-                cg.stroke(CGRect(x: 2, y: 2, width: dipSize.width - 4, height: dipSize.height - 4))
-
-                // Optical reticle in center of macro crop
-                let midX = dipSize.width * 0.5
-                let midY = dipSize.height * 0.5
-                cg.setStrokeColor(UIColor(red: 0.20, green: 0.92, blue: 0.55, alpha: 0.78).cgColor)
-                cg.setLineWidth(1.2)
-                cg.stroke(CGRect(x: midX - 64, y: midY - 28, width: 128, height: 56))
-
-                NSString(string: "LIVE MACRO (3.3x) · SLAVE #\(slaveId) (\(binStr))").draw(
-                    at: CGPoint(x: 10, y: 6),
-                    withAttributes: titleAttrs
-                )
-                NSString(string: String(format: "OPTICAL LOCK (%.0f, %.0f) · ANGLE %+.1f° · PAGE 5", cx, cy, angleDeg)).draw(
-                    at: CGPoint(x: 10, y: dipSize.height - 17),
-                    withAttributes: weightAttrs
-                )
-            } else {
-                // Blue RS-485 PCB
-                let pcbRect = CGRect(x: 18, y: 34, width: 324, height: 150)
-                cg.setFillColor(UIColor(red: 0.06, green: 0.35, blue: 0.64, alpha: 1.0).cgColor)
-                cg.fill(pcbRect)
-                cg.setStrokeColor(UIColor(red: 0.22, green: 0.74, blue: 0.97, alpha: 1.0).cgColor)
-                cg.setLineWidth(2.0)
-                cg.stroke(pcbRect)
-
-                // Red SW1 DIP-8 Switch Block
-                let swRect = CGRect(x: 42, y: 58, width: 276, height: 96)
-                cg.setFillColor(UIColor(red: 0.75, green: 0.14, blue: 0.21, alpha: 1.0).cgColor)
-                cg.fill(swRect)
-                cg.setStrokeColor(UIColor(white: 0.95, alpha: 0.8).cgColor)
-                cg.setLineWidth(1.2)
-                cg.stroke(swRect)
-
-                let smallAttrs: [NSAttributedString.Key: Any] = [
-                    .font: UIFont.monospacedSystemFont(ofSize: 9.5, weight: .bold),
-                    .foregroundColor: UIColor.white,
-                ]
-
-                for i in 0..<8 {
-                    let x = CGFloat(54 + i * 32)
-                    let isOn = dipBits[i] == 1
-                    cg.setFillColor(UIColor(red: 0.16, green: 0.07, blue: 0.09, alpha: 1.0).cgColor)
-                    cg.fill(CGRect(x: x, y: 74, width: 20, height: 64))
-
-                    let knobY: CGFloat = isOn ? 77.0 : 107.0
-                    cg.setFillColor(
-                        isOn
-                            ? UIColor(red: 0.20, green: 0.92, blue: 0.55, alpha: 1.0).cgColor
-                            : UIColor(white: 0.95, alpha: 1.0).cgColor
+                    let waitAttrs: [NSAttributedString.Key: Any] = [
+                        .font: UIFont.monospacedSystemFont(ofSize: 15, weight: .bold),
+                        .foregroundColor: UIColor(red: 0.35, green: 0.82, blue: 0.98, alpha: 1.0),
+                    ]
+                    NSString(string: "OPENING FIELDSCAN CAMERA (AVFOUNDATION 20 FPS)...").draw(
+                        at: CGPoint(x: 215, y: 258),
+                        withAttributes: waitAttrs
                     )
-                    cg.fill(CGRect(x: x + 2, y: knobY, width: 16, height: 26))
+                } else if mode == "custom", let custData = customJpeg, let custImg = UIImage(data: custData) {
+                    custImg.draw(in: CGRect(origin: .zero, size: size))
+                } else {
+                    // Draw ESD Inspection Mat
+                    if let matImg = cachedEsdMatImage {
+                        matImg.draw(in: CGRect(origin: .zero, size: size))
+                    } else {
+                        cg.setFillColor(UIColor(red: 0.12, green: 0.13, blue: 0.14, alpha: 1.0).cgColor)
+                        cg.fill(CGRect(origin: .zero, size: size))
+                    }
 
-                    NSString(string: "\(i + 1)").draw(at: CGPoint(x: x + 6, y: 59), withAttributes: smallAttrs)
-                    NSString(string: "\(Self.dipWeights[i])").draw(at: CGPoint(x: x + 1, y: 140), withAttributes: weightAttrs)
+                    cg.saveGState()
+                    cg.translateBy(x: cx, y: cy)
+                    cg.rotate(by: angleRad)
+
+                    // Soft drop shadow on ESD mat
+                    cg.setFillColor(UIColor(white: 0.0, alpha: 0.45).cgColor)
+                    let shadowPath = UIBezierPath(
+                        roundedRect: CGRect(x: -probeHalfLen + 6, y: -probeHalfRad + 8, width: probeLen, height: probeHalfRad * 2.0),
+                        cornerRadius: 14
+                    )
+                    cg.addPath(shadowPath.cgPath)
+                    cg.fillPath()
+
+                    // Draw underlying manual photograph crop from page_9.png or page_5.png
+                    if isPcbOpen, let openImg = cachedOpenProbeImage {
+                        openImg.draw(in: CGRect(x: -probeHalfLen, y: -probeHalfRad, width: probeLen, height: probeHalfRad * 2.0), blendMode: .normal, alpha: 0.42)
+                    } else if let closedImg = cachedClosedProbeImage {
+                        closedImg.draw(in: CGRect(x: -probeHalfLen, y: -probeHalfRad, width: probeLen, height: probeHalfRad * 2.0), blendMode: .normal, alpha: 0.42)
+                    }
+
+                    // Draw crisp 140x16mm TZ THT-02 physical assembly over manual sprite
+                    cg.setFillColor(UIColor(red: 0.11, green: 0.12, blue: 0.14, alpha: 1.0).cgColor)
+                    cg.fill(CGRect(x: -320, y: -9, width: 84, height: 18))
+
+                    cg.setFillColor(UIColor(red: 0.52, green: 0.56, blue: 0.61, alpha: 1.0).cgColor)
+                    let glandPath = UIBezierPath(roundedRect: CGRect(x: -238, y: -22, width: 54, height: 44), cornerRadius: 8)
+                    cg.addPath(glandPath.cgPath)
+                    cg.fillPath()
+
+                    cg.setFillColor(UIColor(red: 0.76, green: 0.79, blue: 0.83, alpha: 1.0).cgColor)
+                    cg.fill(CGRect(x: -184, y: -26, width: 196, height: 52))
+                    cg.setFillColor(UIColor(white: 0.94, alpha: 0.55).cgColor)
+                    cg.fill(CGRect(x: -182, y: -15, width: 192, height: 10))
+
+                    cg.setFillColor(UIColor(red: 0.64, green: 0.68, blue: 0.73, alpha: 1.0).cgColor)
+                    cg.fill(CGRect(x: -22, y: -38, width: 44, height: 76))
+
+                    if isPcbOpen {
+                        cg.setFillColor(UIColor(red: 0.55, green: 0.59, blue: 0.64, alpha: 1.0).cgColor)
+                        cg.fill(CGRect(x: 12, y: -22, width: 16, height: 44))
+                        cg.setFillColor(UIColor(red: 0.05, green: 0.36, blue: 0.65, alpha: 1.0).cgColor)
+                        cg.fill(CGRect(x: 26, y: -20, width: 86, height: 40))
+                        cg.setStrokeColor(UIColor(red: 0.22, green: 0.74, blue: 0.97, alpha: 1.0).cgColor)
+                        cg.setLineWidth(1.5)
+                        cg.stroke(CGRect(x: 26, y: -20, width: 86, height: 40))
+                        cg.setFillColor(UIColor(red: 0.76, green: 0.14, blue: 0.22, alpha: 1.0).cgColor)
+                        cg.fill(CGRect(x: 35, y: -13, width: 66, height: 26))
+                        for pinIdx in 0..<8 {
+                            let px = CGFloat(38 + pinIdx * 8)
+                            let bitOn = dipBits[pinIdx] == 1
+                            cg.setFillColor(UIColor(red: 0.18, green: 0.08, blue: 0.10, alpha: 1.0).cgColor)
+                            cg.fill(CGRect(x: px, y: -10, width: 5.5, height: 20))
+                            cg.setFillColor(UIColor.white.cgColor)
+                            let ky: CGFloat = bitOn ? -9.0 : 1.0
+                            cg.fill(CGRect(x: px + 0.5, y: ky, width: 4.5, height: 8.0))
+                        }
+                        cg.setFillColor(UIColor(red: 0.76, green: 0.79, blue: 0.83, alpha: 1.0).cgColor)
+                        cg.fill(CGRect(x: 112, y: -26, width: 68, height: 52))
+                    } else {
+                        cg.setFillColor(UIColor(red: 0.76, green: 0.79, blue: 0.83, alpha: 1.0).cgColor)
+                        cg.fill(CGRect(x: 12, y: -26, width: 168, height: 52))
+                        cg.setFillColor(UIColor(white: 0.94, alpha: 0.55).cgColor)
+                        cg.fill(CGRect(x: 14, y: -15, width: 164, height: 10))
+                    }
+
+                    cg.setFillColor(UIColor(red: 0.10, green: 0.12, blue: 0.15, alpha: 1.0).cgColor)
+                    cg.fill(CGRect(x: 180, y: -27, width: 14, height: 54))
+                    cg.setFillColor(UIColor(red: 0.72, green: 0.77, blue: 0.82, alpha: 1.0).cgColor)
+                    let strainerPath = UIBezierPath(roundedRect: CGRect(x: 194, y: -26, width: 74, height: 52), cornerRadius: 10)
+                    cg.addPath(strainerPath.cgPath)
+                    cg.fillPath()
+                    cg.setFillColor(UIColor(red: 0.32, green: 0.37, blue: 0.43, alpha: 1.0).cgColor)
+                    for sy in [-16.0, -6.0, 4.0, 14.0] as [CGFloat] {
+                        cg.fill(CGRect(x: 204, y: sy, width: 50, height: 4))
+                    }
+
+                    if isStrainerFault {
+                        let patchRect = CGRect(x: 198, y: -25, width: 62, height: 50)
+                        cg.setFillColor(UIColor(red: 0.92, green: 0.22, blue: 0.12, alpha: 0.90).cgColor)
+                        cg.fill(patchRect)
+                        cg.setStrokeColor(UIColor(red: 1.0, green: 0.88, blue: 0.18, alpha: 1.0).cgColor)
+                        cg.setLineWidth(3.0)
+                        cg.move(to: CGPoint(x: patchRect.minX + 5, y: patchRect.minY + 5))
+                        cg.addLine(to: CGPoint(x: patchRect.maxX - 5, y: patchRect.maxY - 5))
+                        cg.move(to: CGPoint(x: patchRect.minX + 5, y: patchRect.maxY - 5))
+                        cg.addLine(to: CGPoint(x: patchRect.maxX - 5, y: patchRect.minY + 5))
+                        cg.strokePath()
+                    }
+                    if isGlandFault {
+                        let glandFaultRect = CGRect(x: -236, y: -22, width: 50, height: 44)
+                        cg.setFillColor(UIColor(red: 0.94, green: 0.25, blue: 0.10, alpha: 0.90).cgColor)
+                        cg.fill(glandFaultRect)
+                        cg.setStrokeColor(UIColor(red: 1.0, green: 0.85, blue: 0.15, alpha: 1.0).cgColor)
+                        cg.setLineWidth(2.8)
+                        cg.move(to: CGPoint(x: -255, y: -6))
+                        cg.addLine(to: CGPoint(x: -232, y: -16))
+                        cg.move(to: CGPoint(x: -255, y: 6))
+                        cg.addLine(to: CGPoint(x: -232, y: 16))
+                        cg.strokePath()
+                    }
+
+                    let markAttrs: [NSAttributedString.Key: Any] = [
+                        .font: UIFont.monospacedSystemFont(ofSize: 11, weight: .bold),
+                        .foregroundColor: UIColor(red: 0.22, green: 0.27, blue: 0.33, alpha: 0.90),
+                    ]
+                    NSString(string: "TZ THT-02  RS-485 · SHT30").draw(at: CGPoint(x: -168, y: -6), withAttributes: markAttrs)
+                    cg.restoreGState()
+
+                    if isHandScrewdriver {
+                        let tip = CGPoint(x: toolTipPt[0], y: toolTipPt[1])
+                        let shaftEnd = CGPoint(x: toolBasePt[0], y: toolBasePt[1])
+                        let handleEnd = CGPoint(x: toolBasePt[0] + 72, y: toolBasePt[1] + 88)
+                        cg.setStrokeColor(UIColor(red: 0.85, green: 0.88, blue: 0.92, alpha: 1.0).cgColor)
+                        cg.setLineWidth(5.0)
+                        cg.move(to: tip)
+                        cg.addLine(to: shaftEnd)
+                        cg.strokePath()
+                        cg.setStrokeColor(UIColor(red: 0.89, green: 0.15, blue: 0.12, alpha: 1.0).cgColor)
+                        cg.setLineWidth(20.0)
+                        cg.setLineCap(.round)
+                        cg.move(to: shaftEnd)
+                        cg.addLine(to: handleEnd)
+                        cg.strokePath()
+                        cg.setFillColor(UIColor(red: 0.81, green: 0.62, blue: 0.49, alpha: 0.96).cgColor)
+                        cg.beginPath()
+                        for (idx, pt) in handContourPts.enumerated() {
+                            let p = CGPoint(x: pt[0], y: pt[1])
+                            if idx == 0 { cg.move(to: p) } else { cg.addLine(to: p) }
+                        }
+                        cg.closePath()
+                        cg.fillPath()
+                    }
                 }
-
-                NSString(string: "SW1 DIP-8 MACRO (3.3x) · SLAVE #\(slaveId) (\(binStr))").draw(
-                    at: CGPoint(x: 18, y: 10),
-                    withAttributes: titleAttrs
-                )
-                NSString(string: "ON ↑ (WEIGHTS 128..1) · MANUAL V1.1 PAGE 5").draw(
-                    at: CGPoint(x: 18, y: 194),
-                    withAttributes: weightAttrs
-                )
             }
-        }
 
-        let rawData = (useLiveCamera && liveJpeg != nil) ? liveJpeg! : (rawUIImage.jpegData(compressionQuality: 0.88) ?? Data())
-        let hudData = hudUIImage.jpegData(compressionQuality: 0.86) ?? rawData
-        let dipData = dipUIImage.jpegData(compressionQuality: 0.88) ?? rawData
+            let hudRenderer = UIGraphicsImageRenderer(size: size, format: format)
+            let hudUIImage = hudRenderer.image { ctx in
+                rawUIImage.draw(in: CGRect(origin: .zero, size: size))
+                drawHudOverlay(cg: ctx.cgContext, width: width, overlay: overlaySnapshot)
+            }
+            rawData = rawUIImage.jpegData(compressionQuality: 0.84) ?? Data()
+            hudDataOpt = hudUIImage.jpegData(compressionQuality: 0.84) ?? rawData
+        }
 
         let srcLabel: String
         if useLiveCamera {
@@ -2398,8 +2633,12 @@ public final class StandaloneFieldScanServer: NSObject, AVSpeechSynthesizerDeleg
 
         stateLock.lock()
         latestRawJpeg = rawData
-        latestHudJpeg = hudData
-        latestDipCropJpeg = dipData
+        latestLazyOverlay = overlaySnapshot
+        if let hudReady = hudDataOpt {
+            latestHudJpeg = hudReady
+            lastHudRenderUptime = nowUptime
+            lastHudRenderSeq = seq
+        }
         latestVisionTelemetry = visionTel
         stateLock.unlock()
         #endif
@@ -3407,6 +3646,7 @@ public final class StandaloneFieldScanServer: NSObject, AVSpeechSynthesizerDeleg
                 "preferred_language": prefLang,
                 "supported_languages": ["en", "es"],
                 "on_device_speech": checkOnDeviceSpeechCapabilities(),
+                "tts": FieldScanKokoroEngine.shared.telemetrySnapshot(),
             ],
             "copilot_registry_count": FieldScanCopilotRegistry.shared.buildActionRegistry().count,
             "manifest": FieldScanSessionEngine.shared.verifyResourceManifest(),
@@ -3432,11 +3672,19 @@ public final class StandaloneFieldScanServer: NSObject, AVSpeechSynthesizerDeleg
         let sceneGen = activeSceneGeneration
         stateLock.unlock()
 
+        let thermalLabel: String
+        switch ProcessInfo.processInfo.thermalState {
+        case .fair: thermalLabel = "fair"
+        case .serious: thermalLabel = "serious"
+        case .critical: thermalLabel = "critical"
+        default: thermalLabel = "nominal"
+        }
         let sysInfo: [String: Any] = [
             "model_name": modelLabel,
             "ram_used_gb": (mem.usedMemoryEstimateGB * 100).rounded() / 100,
             "ram_total_gb": (mem.physicalMemoryGB * 100).rounded() / 100,
             "cpu_percent": 14.2,
+            "thermal_state": thermalLabel,
             "last_latency_ms": latMs,
             "tokens_per_sec": tokSec,
         ]
@@ -3486,6 +3734,7 @@ public final class StandaloneFieldScanServer: NSObject, AVSpeechSynthesizerDeleg
             "offline_verified": strictlyOffline,
             "blocked_external_attempts": 0,
             "catalog_sync": syncTel,
+            "assistant": FieldScanCatalogClient.shared.getAssistantTelemetry(),
             "fps": visionTel["fps"] ?? 25.0,
             "vision": visionTel,
             "modbus": modbusTel,
@@ -4821,30 +5070,143 @@ public final class StandaloneFieldScanServer: NSObject, AVSpeechSynthesizerDeleg
         let estDur = max(0.8, Double(cleaned.count) * 0.055)
         FieldScanSessionEngine.shared.registerTTSPlayback(cleaned, estimatedDurationS: speakOnDevice ? estDur : 0.0)
 
-        // Speak aloud immediately through the iPad Air M4 native audio output with natural premium/enhanced voice
+        // Primary: Offline Neural Kokoro-82M CoreML (24 kHz ANE); seamless fallback: Apple AVSpeechSynthesizer
         if speakOnDevice {
             let nowUp = ProcessInfo.processInfo.systemUptime
             stateLock.lock()
+            let useWideband = !(handsFreeActive || pttRecordingActive)
             ttsSpeakingFlag = true
-            ttsExpectedEndUptime = nowUp + estDur + 1.5
+            ttsExpectedEndUptime = nowUp + estDur + 1.8
             lastTtsActiveUptime = nowUp
             stateLock.unlock()
 
-            DispatchQueue.main.async { [weak self] in
-                guard let self = self else { return }
-                self.configureAudioSessionForOfflineVoice(force: false)
-                if self.speechSynthesizer.isSpeaking {
-                    self.speechSynthesizer.stopSpeaking(at: .immediate)
+            configureAudioSessionForOfflineVoice(force: false, preferWidebandPlayback: useWideband)
+            let kokoroAccepted = FieldScanKokoroEngine.shared.speak(
+                cleaned,
+                language: language,
+                interrupt: true,
+                onStarted: { [weak self] in
+                    guard let self = self else { return }
+                    let t = ProcessInfo.processInfo.systemUptime
+                    self.stateLock.lock()
+                    self.ttsSpeakingFlag = true
+                    self.ttsUtteranceStartUptime = t
+                    self.lastTtsActiveUptime = t
+                    self.bargeInConsecutiveFrames = 0
+                    self.stateLock.unlock()
+                },
+                onFinished: { [weak self] in
+                    guard let self = self else { return }
+                    let t = ProcessInfo.processInfo.systemUptime
+                    self.stateLock.lock()
+                    self.ttsSpeakingFlag = false
+                    self.ttsExpectedEndUptime = 0
+                    self.lastTtsActiveUptime = t
+                    self.bargeInConsecutiveFrames = 0
+                    self.livePartialTranscript = ""
+                    self.lastTranscriptChangeTime = 0
+                    self.needsSpeechTaskResetAfterTts = true
+                    self.stateLock.unlock()
+                    FieldScanSessionEngine.shared.setAudioState("idle")
                 }
-                let utterance = AVSpeechUtterance(string: cleaned)
-                utterance.voice = self.selectBestSpeechVoice(for: cleaned, language: language)
-                utterance.rate = 0.50
-                utterance.pitchMultiplier = 1.0
-                utterance.volume = 1.0
-                self.speechSynthesizer.speak(utterance)
+            )
+            if kokoroAccepted {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self else { return }
+                    if self.speechSynthesizer.isSpeaking {
+                        self.speechSynthesizer.stopSpeaking(at: .immediate)
+                    }
+                }
+            } else {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self else { return }
+                    self.configureAudioSessionForOfflineVoice(force: false, preferWidebandPlayback: useWideband)
+                    if self.speechSynthesizer.isSpeaking {
+                        self.speechSynthesizer.stopSpeaking(at: .immediate)
+                    }
+                    let utterance = AVSpeechUtterance(string: cleaned)
+                    utterance.voice = self.selectBestSpeechVoice(for: cleaned, language: language)
+                    utterance.rate = 0.50
+                    utterance.pitchMultiplier = 1.0
+                    utterance.volume = 1.0
+                    self.speechSynthesizer.speak(utterance)
+                }
             }
         }
         return buildFallbackConfirmationWav(durationSeconds: 0.08).base64EncodedString()
+    }
+
+    /// Streams a single spoken clause onto Kokoro-82M CoreML ANE (or `AVSpeechSynthesizer` fallback) during Cloud SSE delivery ($0 TTS tokens).
+    /// Never invokes `AVSpeechSynthesizer` inside `audioEngineQueue` (`133175c` CoreAudio anti-deadlock invariant).
+    public func enqueueSpokenClauseOnDevice(_ rawClause: String, isFirstClause: Bool, language: String = "en") {
+        let cleaned = cleanTextForTTS(rawClause, maxChars: 220)
+        guard !cleaned.isEmpty else { return }
+        let estDur = max(0.55, Double(cleaned.count) * 0.052)
+        FieldScanSessionEngine.shared.registerTTSPlayback(cleaned, estimatedDurationS: estDur)
+
+        let nowUp = ProcessInfo.processInfo.systemUptime
+        stateLock.lock()
+        let useWideband = !(handsFreeActive || pttRecordingActive)
+        ttsSpeakingFlag = true
+        ttsExpectedEndUptime = max(ttsExpectedEndUptime, nowUp) + estDur + (isFirstClause ? 1.5 : 0.5)
+        lastTtsActiveUptime = nowUp
+        stateLock.unlock()
+
+        configureAudioSessionForOfflineVoice(force: false, preferWidebandPlayback: useWideband)
+        let kokoroAccepted = FieldScanKokoroEngine.shared.speak(
+            cleaned,
+            language: language,
+            interrupt: isFirstClause,
+            onStarted: { [weak self] in
+                guard let self = self else { return }
+                let t = ProcessInfo.processInfo.systemUptime
+                self.stateLock.lock()
+                self.ttsSpeakingFlag = true
+                if isFirstClause { self.ttsUtteranceStartUptime = t }
+                self.lastTtsActiveUptime = t
+                self.bargeInConsecutiveFrames = 0
+                self.stateLock.unlock()
+            },
+            onFinished: { [weak self] in
+                guard let self = self else { return }
+                let t = ProcessInfo.processInfo.systemUptime
+                self.stateLock.lock()
+                self.ttsSpeakingFlag = false
+                self.ttsExpectedEndUptime = 0
+                self.lastTtsActiveUptime = t
+                self.bargeInConsecutiveFrames = 0
+                self.livePartialTranscript = ""
+                self.lastTranscriptChangeTime = 0
+                self.needsSpeechTaskResetAfterTts = true
+                self.stateLock.unlock()
+                FieldScanSessionEngine.shared.setAudioState("idle")
+            }
+        )
+        if kokoroAccepted {
+            if isFirstClause {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self else { return }
+                    if self.speechSynthesizer.isSpeaking {
+                        self.speechSynthesizer.stopSpeaking(at: .immediate)
+                    }
+                }
+            }
+            return
+        }
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.configureAudioSessionForOfflineVoice(force: false, preferWidebandPlayback: useWideband)
+            if isFirstClause && self.speechSynthesizer.isSpeaking {
+                self.speechSynthesizer.stopSpeaking(at: .immediate)
+            }
+            let utterance = AVSpeechUtterance(string: cleaned)
+            utterance.voice = self.selectBestSpeechVoice(for: cleaned, language: language)
+            utterance.rate = 0.51
+            utterance.pitchMultiplier = 1.0
+            utterance.volume = 1.0
+            self.speechSynthesizer.speak(utterance)
+        }
     }
 
     private func cleanTextForTTS(_ text: String, maxChars: Int = 280) -> String {
@@ -5425,6 +5787,7 @@ public final class StandaloneFieldScanServer: NSObject, AVSpeechSynthesizerDeleg
         let rawJpegForAI: Data? = includeCam ? getRawJpeg() : nil
 
         let bridge = LlamaServerBridge.shared
+        var streamedClauseIdx = 0
         let engineResult = FieldScanConversationEngine.shared.executeQuery(
             query: query,
             zoneHint: zoneHint,
@@ -5438,6 +5801,13 @@ public final class StandaloneFieldScanServer: NSObject, AVSpeechSynthesizerDeleg
             catalogDescriptor: catDescriptor,
             sceneGeneration: sceneGen,
             turnId: turnId,
+            sessionKey: resolvedSessionId,
+            onSpokenClause: { [weak self] clause in
+                guard let self = self else { return }
+                let isFirst = (streamedClauseIdx == 0)
+                streamedClauseIdx += 1
+                self.enqueueSpokenClauseOnDevice(clause, isFirstClause: isFirst, language: "en")
+            },
             describeDipFn: { addr in Self.describeDipPins(address: addr) }
         )
 
@@ -5457,6 +5827,9 @@ public final class StandaloneFieldScanServer: NSObject, AVSpeechSynthesizerDeleg
         let primaryPageOpt = engineResult["manual_page"] as? Int
         let manualSectionOpt = engineResult["manual_section"] as? [String: Any]
         let citations = (engineResult["citations"] as? [[String: Any]]) ?? []
+        let structuredToolActions = (engineResult["structured_tool_actions"] as? [[String: Any]]) ?? []
+        let streamedTtsAlready = (engineResult["streamed_tts_already"] as? Bool) ?? false
+        let hybridTelemetry = engineResult["hybrid_telemetry"]
 
         // Store visual/simulated DIP rocker state separately from `targetSlaveId` (`M4-BUS-01`)
         if let ta = twinActionOpt, let reqSlave = ta["target_slave_id"] as? Int, (1...247).contains(reqSlave) {
@@ -5465,10 +5838,10 @@ public final class StandaloneFieldScanServer: NSObject, AVSpeechSynthesizerDeleg
             stateLock.unlock()
         }
 
-        // Parse any validated [[ACTION:action_id|{json}]] directives emitted by the local M4 LLM so ANY natural phrasing can control UI/PDF/3D!
+        // Merge validated native Cloud tool calls + any [[ACTION:action_id|{json}]] directives deterministically
         let parsedLLM = FieldScanCopilotRegistry.shared.parseLLMActionDirectives(from: diagnosisText)
         diagnosisText = parsedLLM.cleanText
-        let llmValidatedActions = parsedLLM.actions
+        let llmValidatedActions = structuredToolActions.isEmpty ? parsedLLM.actions : structuredToolActions
 
         // Apply deterministic grounding filter (`IA-04`, `M4-DOC-01`) with dynamic page ceiling
         let maxDocPages = ((catDescriptor?["documents"] as? [[String: Any]])?.compactMap { $0["page_count"] as? Int }.max()) ?? 9
@@ -5511,8 +5884,13 @@ public final class StandaloneFieldScanServer: NSObject, AVSpeechSynthesizerDeleg
         let andonNow = mbHealthy ? "GREEN" : (explodePcb ? "YELLOW" : "RED")
         stateLock.unlock()
 
-        // Always speak conversational / vision / LLM replies immediately on-device!
-        let audioB64 = synthesizeSpeechB64(diagnosisText, speakOnDevice: true, language: detLang)
+        // Always speak conversational / vision / LLM replies immediately on-device (skip duplicate speak if clauses already streamed live!)
+        let audioB64: String
+        if streamedTtsAlready {
+            audioB64 = buildFallbackConfirmationWav(durationSeconds: 0.08).base64EncodedString()
+        } else {
+            audioB64 = synthesizeSpeechB64(diagnosisText, speakOnDevice: true, language: detLang)
+        }
         let shouldHighlightZone = (intentStr == "sensor_diagnostics") && (!mbHealthy || pcbOpen) && (targetZoneOpt != nil && !(targetZoneOpt!.isEmpty))
         let focusDipOut = explodePcb || ((twinActionOpt?["open_dip_pip"] as? Bool) == true)
 
@@ -5557,7 +5935,11 @@ public final class StandaloneFieldScanServer: NSObject, AVSpeechSynthesizerDeleg
             "tokens_per_sec": 44.2,
             "model": modelUsed,
             "audio_wav_b64": audioB64,
+            "streamed_tts_already": streamedTtsAlready,
         ]
+        if let ht = hybridTelemetry {
+            llmResp["hybrid_telemetry"] = ht
+        }
         if !llmValidatedActions.isEmpty {
             let llmPlan: [String: Any] = [
                 "schema": "copilot_action_plan_v1",
@@ -6237,6 +6619,9 @@ public final class StandaloneFieldScanServer: NSObject, AVSpeechSynthesizerDeleg
            SFSpeechRecognizer.authorizationStatus() == .authorized {
             let req = SFSpeechAudioBufferRecognitionRequest()
             req.shouldReportPartialResults = true
+            req.contextualStrings = FieldScanVisionDetector.industrialOcrCustomWords + [
+                "Modbus", "Slave", "X-Ray", "datasheet", "strainer", "flange", "cable gland", "explode", "PUSR",
+            ]
             if recognizer.supportsOnDeviceRecognition {
                 req.requiresOnDeviceRecognition = true
             }
@@ -6274,7 +6659,8 @@ public final class StandaloneFieldScanServer: NSObject, AVSpeechSynthesizerDeleg
         liveSpeechTask = optionalTask
         stateLock.unlock()
 
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: tapFormat) { [weak self] buffer, _ in
+        // 4096 frames @ 48 kHz (~85 ms) = 11.7 callbacks/sec instead of 47/sec -> 4x less audio tap CPU & lock overhead
+        inputNode.installTap(onBus: 0, bufferSize: 4096, format: tapFormat) { [weak self] buffer, _ in
             guard let self = self else { return }
             let frameLen = Int(buffer.frameLength)
             guard frameLen > 0 else { return }
@@ -6295,25 +6681,30 @@ public final class StandaloneFieldScanServer: NSObject, AVSpeechSynthesizerDeleg
             }
 
             let pct = min(100, max(6, Int((rms * 420.0).rounded())))
-            let pcmChunk = Self.extract16kHzInt16Samples(from: buffer)
 
             // Lock-only acoustic echo & real-time Barge-In guard (with M4 `.voiceChat` hardware AEC active)
             self.stateLock.lock()
             let isPtt = self.pttRecordingActive
             var isSpeakingNow = self.isTtsSpeakingLocked(now: now)
+            let hasActiveVoice = self.liveVoiceDetectedInSession
+            let hasNativeAsr = (self.liveSpeechRequest != nil)
             if isSpeakingNow && !isPtt {
                 self.lastTtsActiveUptime = now
             }
 
+            // Skip 16 kHz PCM resampling & heap allocation during silent idle listening when Apple on-device ASR is active
+            let needsPcmChunk = isPtt || hasActiveVoice || rms >= 0.012 || !hasNativeAsr
+            let pcmChunk: [Int16] = needsPcmChunk ? Self.extract16kHzInt16Samples(from: buffer) : []
+
             if !isPtt && (isSpeakingNow || (now - self.lastTtsActiveUptime) < 0.72) {
-                // Real-time Barge-In: require sustained human speech well above speaker bleed (RMS >= 0.095 for 5 frames after 0.55s)
+                // Real-time Barge-In: 2 consecutive 85ms frames (~170ms sustained speech >= 0.095 RMS after 0.55s)
                 if isSpeakingNow && (now - self.ttsUtteranceStartUptime) >= 0.55 && rms >= 0.095 {
                     self.bargeInConsecutiveFrames += 1
                 } else {
                     self.bargeInConsecutiveFrames = 0
                 }
 
-                if self.bargeInConsecutiveFrames >= 5 {
+                if self.bargeInConsecutiveFrames >= 2 {
                     self.bargeInConsecutiveFrames = 0
                     self.ttsSpeakingFlag = false
                     self.ttsExpectedEndUptime = 0
@@ -6324,7 +6715,9 @@ public final class StandaloneFieldScanServer: NSObject, AVSpeechSynthesizerDeleg
                     self.lastTranscriptChangeTime = 0
                     self.liveRecordedPcmSamples = self.livePreRollPcmSamples
                     self.livePreRollPcmSamples.removeAll(keepingCapacity: true)
-                    self.liveRecordedPcmSamples.append(contentsOf: pcmChunk)
+                    if !pcmChunk.isEmpty {
+                        self.liveRecordedPcmSamples.append(contentsOf: pcmChunk)
+                    }
                     self.liveVoiceDetectedInSession = true
                     self.liveActiveSpeechFrames = 2
                     self.lastVoiceActivityTime = now
@@ -6335,10 +6728,12 @@ public final class StandaloneFieldScanServer: NSObject, AVSpeechSynthesizerDeleg
                     return
                 }
 
-                // Keep a rolling 200ms pre-roll so the first consonant of an interruption is never clipped
-                self.livePreRollPcmSamples.append(contentsOf: pcmChunk)
-                if self.livePreRollPcmSamples.count > 3200 {
-                    self.livePreRollPcmSamples.removeFirst(self.livePreRollPcmSamples.count - 3200)
+                // Keep a rolling ~200ms pre-roll (amortized trim only when > 4800 to avoid O(n) shift every callback)
+                if !pcmChunk.isEmpty {
+                    self.livePreRollPcmSamples.append(contentsOf: pcmChunk)
+                    if self.livePreRollPcmSamples.count > 4800 {
+                        self.livePreRollPcmSamples.removeFirst(self.livePreRollPcmSamples.count - 3200)
+                    }
                 }
                 self.liveMicRmsPct = 6
                 self.livePartialTranscript = ""
@@ -6361,7 +6756,7 @@ public final class StandaloneFieldScanServer: NSObject, AVSpeechSynthesizerDeleg
                 } else if self.liveActiveSpeechFrames == 0 {
                     self.liveActiveSpeechFrames = 1
                 }
-                if self.liveRecordedPcmSamples.count < 256_000 {
+                if !pcmChunk.isEmpty && self.liveRecordedPcmSamples.count < 256_000 {
                     self.liveRecordedPcmSamples.append(contentsOf: pcmChunk)
                 }
             } else {
@@ -6378,13 +6773,13 @@ public final class StandaloneFieldScanServer: NSObject, AVSpeechSynthesizerDeleg
                 }
 
                 if self.liveVoiceDetectedInSession {
-                    if self.liveRecordedPcmSamples.count < 256_000 {
+                    if !pcmChunk.isEmpty && self.liveRecordedPcmSamples.count < 256_000 {
                         self.liveRecordedPcmSamples.append(contentsOf: pcmChunk)
                     }
-                } else {
+                } else if !pcmChunk.isEmpty {
                     self.livePreRollPcmSamples.append(contentsOf: pcmChunk)
                     if self.livePreRollPcmSamples.count > 6400 {
-                        self.livePreRollPcmSamples.removeFirst(self.livePreRollPcmSamples.count - 6400)
+                        self.livePreRollPcmSamples.removeFirst(self.livePreRollPcmSamples.count - 3200)
                     }
                 }
             }
@@ -6495,6 +6890,9 @@ public final class StandaloneFieldScanServer: NSObject, AVSpeechSynthesizerDeleg
             }
             let req = SFSpeechAudioBufferRecognitionRequest()
             req.shouldReportPartialResults = true
+            req.contextualStrings = FieldScanVisionDetector.industrialOcrCustomWords + [
+                "Modbus", "Slave", "X-Ray", "datasheet", "strainer", "flange", "cable gland", "explode", "PUSR",
+            ]
             if recognizer.supportsOnDeviceRecognition {
                 req.requiresOnDeviceRecognition = true
             }
@@ -6525,6 +6923,7 @@ public final class StandaloneFieldScanServer: NSObject, AVSpeechSynthesizerDeleg
     }
 
     private func stopTtsImmediatelyOnMain() {
+        FieldScanKokoroEngine.shared.stopSpeaking()
         stateLock.lock()
         ttsSpeakingFlag = false
         ttsExpectedEndUptime = 0
@@ -6922,12 +7321,21 @@ public final class StandaloneFieldScanServer: NSObject, AVSpeechSynthesizerDeleg
         let words = currentTranscript.split(whereSeparator: { $0.isWhitespace })
 
         let hasEnoughWords = words.count >= 2 || (words.count == 1 && currentTranscript.count >= 3)
-        let transcriptReady = !currentTranscript.isEmpty && hasEnoughWords && lastChange > 0 && (now - lastChange) >= 0.60
+        let lastWordLower = (words.last.map { String($0).lowercased().trimmingCharacters(in: .punctuationCharacters) }) ?? ""
+        let trailingIncompleteWords: Set<String> = [
+            "could", "can", "would", "should", "will", "do", "did", "does", "show", "open", "tell",
+            "what", "which", "where", "when", "why", "how", "the", "a", "an", "to", "in", "on", "of",
+            "for", "with", "and", "or", "is", "are", "my", "this", "that", "you", "me", "see", "look",
+        ]
+        let needsLongerPause = (words.count < 4) || trailingIncompleteWords.contains(lastWordLower)
+        let transcriptPauseSec: TimeInterval = needsLongerPause ? 1.15 : 0.78
+        let acousticPauseSec: TimeInterval = needsLongerPause ? 1.25 : 0.92
+        let transcriptReady = !currentTranscript.isEmpty && hasEnoughWords && lastChange > 0 && (now - lastChange) >= transcriptPauseSec
         let acousticVadReady = liveVoiceDetectedInSession
             && liveActiveSpeechFrames >= 5
             && liveRecordedPcmSamples.count >= 4000
             && lastVoiceActivityTime > 0
-            && (now - lastVoiceActivityTime) >= 0.68
+            && (now - lastVoiceActivityTime) >= acousticPauseSec
 
         guard transcriptReady || acousticVadReady else {
             stateLock.unlock()

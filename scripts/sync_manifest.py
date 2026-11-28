@@ -196,6 +196,21 @@ def sync_bundle_resources() -> None:
             ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".DS_Store"),
         )
 
+    # Option A bundled offline neural TTS: sync Kokoro-82M CoreML INT8 weights (~92 MB) into BundleResources/models/
+    # Excluded from resource_manifest.json SHA-256 HMI tree and gitignored so Git stays clean while the .app is self-contained.
+    kokoro_src = PROJECT_ROOT / "vendor" / "models" / "kokoro_coreml"
+    kokoro_dst = BUNDLE_RES_DIR / "models" / "kokoro_coreml"
+    if (kokoro_src / "kokoro_5s.mlmodelc").is_dir() and (kokoro_src / "vocab_index.json").is_file():
+        kokoro_dst.parent.mkdir(parents=True, exist_ok=True)
+        if kokoro_dst.exists():
+            shutil.rmtree(kokoro_dst)
+        shutil.copytree(
+            kokoro_src,
+            kokoro_dst,
+            ignore=shutil.ignore_patterns(".DS_Store", "*.tmp"),
+        )
+        print(f"[sync_manifest] Bundled Kokoro-82M CoreML INT8 neural TTS into {kokoro_dst.relative_to(PROJECT_ROOT)}")
+
 
 def verify_bundle_parity(manifest: dict[str, Any]) -> list[str]:
     mismatches: list[str] = []

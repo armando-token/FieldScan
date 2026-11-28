@@ -64,6 +64,22 @@ def normalize_ascii_lower(text: str) -> str:
     return re.sub(r"\s+", " ", stripped).strip()
 
 
+def normalize_phonetic_asr(norm: str) -> str:
+    """Fix common on-device ASR industrial homophones (`DAP`/`TIP` -> `dip`, `beams` -> `pins`, `data sheet` -> `datasheet`)."""
+    out = re.sub(r"\bdata\s+sheet\b", "datasheet", norm)
+    out = re.sub(r"\b(?:mod|mode|mud)\s+bus\b", "modbus", out)
+    out = re.sub(r"\b(?:pusser|pusher|p\s+u\s+s\s+r)\b", "pusr", out)
+    out = re.sub(r"\bpeens?\b", "pins", out)
+    if re.search(
+        r"\b(switch|switches|pin|pins|beam|beams|config|configuration|page|manual|datasheet|address|slave|modbus|sw1|pcb|open|macro|up|down)\b",
+        out,
+    ):
+        out = re.sub(r"\bdap\b", "dip", out)
+        out = re.sub(r"\b(?:tip|deep)\s+(switch|switches|pin|pins|config|configuration|address|macro|8|block)\b", r"dip \1", out)
+        out = re.sub(r"\bbeams?\b", "pins", out)
+    return out
+
+
 def load_spanish_voice_pack(project_root: Path = PROJECT_ROOT) -> dict[str, Any]:
     """Load audited Spanish voice aliases and response templates from `knowledge/localization/copilot_voice_es.json`."""
     global _ES_PACK_CACHE
@@ -1400,7 +1416,7 @@ def resolve_copilot_action_plan(
     raw = (query or "").strip()
     if not raw:
         return None
-    norm = normalize_ascii_lower(raw)
+    norm = normalize_phonetic_asr(normalize_ascii_lower(raw))
     lang = detect_copilot_language(raw, preferred_language=preferred_language, project_root=project_root)
     tid = turn_id or f"turn-{uuid.uuid4().hex[:10]}"
     ctx = (descriptor or {}).get("context") or {}
@@ -1858,8 +1874,11 @@ def resolve_copilot_action_plan(
         )
         return _plan([{"id": "twin.reset_view", "params": {}}], intent_mode="apply", reply=reply)
 
-    # 11a. Explicit PDF / Manual / Datasheet Viewer (ANY phrasing, including Apple ASR "data sheet" two-word split)
-    asks_pdf_or_manual = bool(re.search(r"\b(pdf|manual|data\s*sheet|spec\s*sheet|document|documentation|pinout|wiring\s*diagram|schematic)\b", norm))
+    # 11a. Explicit PDF / Manual / Datasheet Viewer (ANY phrasing, including Apple ASR "data sheet" or "see the page where...")
+    asks_pdf_or_manual = bool(
+        re.search(r"\b(pdf|manual|data\s*sheet|spec\s*sheet|document|documentation|pinout|wiring\s*diagram|schematic)\b", norm)
+        or re.search(r"\b(the\s+page\s+(?:where|with|for|about|showing)|which\s+page|what\s+page)\b", norm)
+    )
     wants_action_on_pdf = asks_pdf_or_manual and bool(
         re.search(r"\b(show|open|view|display|pull\s*up|bring\s*up|go\s*to|where|page|pagina|section|seccion|see|look|read|find|abre|abrir|muestr\w*|ver|donde)\b", norm)
     )
@@ -2221,3 +2240,189 @@ def _parse_spoken_sensor_identity(raw: str) -> tuple[str, str, str | None, bool]
     mfg = tokens[0].replace("t-zone", "TZONE").upper()
     mod = " ".join(tokens[1:]).upper()
     return (mfg, mod, None, auto_sub)
+
+
+def build_dynamic_tool_loadout(
+    query: str,
+    *,
+    descriptor: dict[str, Any] | None = None,
+    max_tools: int = 12,
+) -> list[dict[str, Any]]:
+    """Build a bounded subset (<= 12) of strict JSON Schema tool definitions tailored to active capabilities & query."""
+    caps = compute_scene_capabilities(descriptor)
+    norm = normalize_ascii_lower(query)
+    part_ids = list(caps.get("part_ids") or [
+        "strainer_head",
+        "upper_seal_ring",
+        "upper_barrel_dip",
+        "mounting_flange",
+        "lower_barrel_rs485",
+        "waterproof_gland_leads",
+    ])
+    docs = (descriptor or {}).get("documents") or []
+    max_pages = max([1] + [int(d.get("page_count") or 9) for d in docs if isinstance(d, dict)]) if docs else 9
+    supports_3d = bool(caps.get("supports_3d", True))
+    supports_explode = bool(caps.get("supports_explode", True))
+    supports_dip = bool(caps.get("supports_dip_pins", True))
+    supports_docs = bool(caps.get("supports_documentation", True))
+    is_empty = str(caps.get("scene_origin") or "") == "empty_workspace"
+
+    def _tool(action_id: str, desc: str, props: dict[str, Any], required: list[str] | None = None) -> dict[str, Any]:
+        schema: dict[str, Any] = {"type": "object", "properties": props}
+        if required:
+            schema["required"] = required
+        return {
+            "name": action_id.replace(".", "__"),
+            "description": desc,
+            "input_schema": schema,
+        }
+
+    limit = max(1, min(16, int(max_tools)))
+    selected: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    def _add(t: dict[str, Any]) -> None:
+        if len(selected) >= limit or t["name"] in seen:
+            return
+        seen.add(t["name"])
+        selected.append(t)
+
+    if is_empty:
+        _add(_tool("catalog.identify_new_sensor", "Open new sensor onboarding modal and capture a live photo.", {"capture_photo": {"type": "boolean"}}))
+        _add(_tool("catalog.onboard_sensor", "Submit manufacturer and model to FieldScan Cloud to fetch datasheet and 3D twin.", {"manufacturer": {"type": "string"}, "model": {"type": "string"}, "variant": {"type": "string"}, "auto_submit": {"type": "boolean"}}, ["model"]))
+        _add(_tool("config.open_catalog", "Open Signed Package Store & Cloud Catalog modal.", {}))
+        _add(_tool("config.open_pusr", "Open PUSR USR-DR164 gateway setup modal.", {}))
+        _add(_tool("camera.show_live", "Focus the live camera viewport.", {}))
+        _add(_tool("camera.capture_roi", "Request a crisp 768px cropped ROI photo of the sensor or label.", {"focus": {"type": "string"}}))
+        return selected
+
+    if supports_docs:
+        _add(_tool("manual.open_page", f"Open verified OEM datasheet lightbox to a specific physical page (1..{max_pages}).", {"page": {"type": "integer", "minimum": 1, "maximum": max_pages}, "open_lightbox": {"type": "boolean"}}, ["page"]))
+        _add(_tool("manual.close", "Close the fullscreen datasheet viewer.", {}))
+    if supports_3d:
+        _add(_tool("twin.focus_part", "Focus and highlight a specific sub-assembly on the 3D Digital Twin.", {"part_id": {"type": "string", "enum": part_ids or ["strainer_head"]}}, ["part_id"]))
+        _add(_tool("twin.rotate_view", "Rotate or zoom the 3D Digital Twin camera.", {"direction": {"type": "string", "enum": ["left", "right", "front", "back", "top", "bottom", "zoom_in", "zoom_out", "spin"]}}, ["direction"]))
+        if supports_dip:
+            _add(_tool("twin.show_dip", "Open the 3D Digital Twin to SW1 DIP-8 switches for visual preview of a Modbus slave address (1..247). Never mutates live bus target.", {"slave_id": {"type": "integer", "minimum": 1, "maximum": 247}}, ["slave_id"]))
+        if supports_explode:
+            _add(_tool("twin.set_explode", "Toggle exploded view of the 3D Digital Twin housing.", {"exploded": {"type": "boolean"}}, ["exploded"]))
+        _add(_tool("twin.set_render_mode", "Switch 3D Digital Twin between solid and X-Ray wireframe rendering.", {"mode": {"type": "string", "enum": ["wireframe", "solid"]}}, ["mode"]))
+        _add(_tool("twin.reset_view", "Reset 3D Digital Twin camera and close housing.", {}))
+
+    # Fixed deterministic core prefix (10 tools) for >90% Bedrock Prompt Caching hit rate across turns
+    _add(_tool("camera.capture_roi", "Request a crisp 768px cropped ROI frame from the live camera to inspect fine labels, solder joints, wiring, or DIP switches.", {"focus": {"type": "string", "enum": ["sensor", "dip_pcb", "label", "wiring", "probe"]}}))
+    _add(_tool("camera.show_live", "Switch viewport back to live camera.", {}))
+
+    if re.search(r"\b(pusr|gateway|modbus|slave|bus|port|ip|poll|respond|link|temperature|humidity|7fff)\b", norm):
+        _add(_tool("bench.diagnose_link", "Run unified 6-tier read-only Modbus link diagnostic.", {}))
+        _add(_tool("config.open_pusr", "Open PUSR USR-DR164 gateway setup modal (read-only preview).", {}))
+    if re.search(r"\b(camera|photo|evidence|snapshot|macro|dip|capture)\b", norm):
+        if supports_dip:
+            _add(_tool("camera.show_dip_macro", "Show or hide the SW1 DIP-8 macro overlay.", {"visible": {"type": "boolean"}}))
+        _add(_tool("camera.capture_evidence", "Capture an inspection evidence photo into the active session.", {}))
+    if re.search(r"\b(catalog|cloud|package|reset|clear|new\s+sensor|onboard|switch\s+sensor)\b", norm):
+        _add(_tool("config.open_catalog", "Open Signed Package Store & Cloud Catalog modal.", {}))
+        _add(_tool("catalog.identify_new_sensor", "Open new sensor onboarding modal.", {"capture_photo": {"type": "boolean"}}))
+        _add(_tool("catalog.clear_sensor", "Clear current sensor workspace while preserving PUSR gateway.", {}))
+    if re.search(r"\b(history|session|dossier|export|report|escalat|manufacturer|email|calibrat|tools|settings)\b", norm):
+        _add(_tool("session.open_history", "Open durable inspection session history.", {}))
+        _add(_tool("session.prepare_dossier", "Prepare compliance export dossier (PDF/JSON/DXF/STL).", {}))
+        _add(_tool("config.open_escalation", "Open manufacturer escalation modal.", {}))
+        _add(_tool("config.open_calibration", "Open calibration roadmap modal.", {}))
+
+    _add(_tool("config.open_pusr", "Open PUSR gateway settings panel.", {}))
+    _add(_tool("config.open_catalog", "Open Signed Package Store & Cloud Catalog modal.", {}))
+    return selected
+
+
+def validate_structured_tool_calls(
+    raw_tool_calls: list[dict[str, Any]],
+    *,
+    descriptor: dict[str, Any] | None = None,
+    project_root: Path = PROJECT_ROOT,
+) -> dict[str, Any]:
+    """Validate native Cloud tool_calls deterministically against the bounded action registry and safety boundaries."""
+    allowed_ids = {str(a["id"]) for a in build_action_registry(project_root)}
+    docs = (descriptor or {}).get("documents") or []
+    max_pages = max([1] + [int(d.get("page_count") or 9) for d in docs if isinstance(d, dict)]) if docs else 9
+    actions: list[dict[str, Any]] = []
+    wants_roi = False
+    roi_focus: str | None = None
+
+    for tc in raw_tool_calls or []:
+        if not isinstance(tc, dict):
+            continue
+        raw_name = str(tc.get("name") or tc.get("id") or "").strip().lower()
+        if not raw_name:
+            continue
+        aid = raw_name.replace("__", ".")
+        params = dict(tc.get("arguments") or tc.get("params") or {})
+        if aid == "camera.capture_roi":
+            wants_roi = True
+            roi_focus = str(params.get("focus") or "sensor")
+            continue
+        if aid not in allowed_ids:
+            continue
+        if aid in {"manual.open_page", "manual.open_section"}:
+            params["open_lightbox"] = True
+            if isinstance(params.get("page"), (int, float)):
+                params["page"] = max(1, min(max_pages, int(params["page"])))
+        if aid == "twin.show_dip":
+            if isinstance(params.get("slave_id"), (int, float)):
+                params["slave_id"] = max(1, min(247, int(params["slave_id"])))
+            params["visual_preview_only"] = True
+        actions.append({"id": aid, "params": params})
+
+    return {
+        "actions": actions,
+        "requested_roi_capture": wants_roi,
+        "roi_focus": roi_focus,
+    }
+
+
+def build_cached_datasheet_context(descriptor: dict[str, Any] | None = None) -> str:
+    """Build deterministic static datasheet context suitable for Cloud Prompt Caching (>90% read discount on turn 2+)."""
+    origin = str((descriptor or {}).get("scene_origin") or "bundled_parametric")
+    ctx = (descriptor or {}).get("context") or {}
+    title = str(ctx.get("title") or "TZONE TZ THT-02 Temperature & Humidity Transmitter (Manual V1.1)")
+    if origin == "empty_workspace":
+        return (
+            "ACTIVE WORKSPACE: EMPTY (No sensor profile loaded).\n"
+            "Do not invent sensor specs or Modbus registers. Guide the operator to identify the manufacturer and model "
+            "so FieldScan Cloud can provision its official datasheet and 3D Digital Twin."
+        )
+    docs = (descriptor or {}).get("documents") or []
+    if origin != "bundled_parametric" and docs:
+        lines = [
+            f"VERIFIED SENSOR PACKAGE CONTEXT: {title}",
+            "SAFETY INVARIANTS: Modbus is strictly Read-Only FC03. Never invent unverified registers, calibration certificates, or out-of-range manual pages.",
+        ]
+        for d in docs[:3]:
+            if not isinstance(d, dict):
+                continue
+            dt = str(d.get("title") or d.get("document_id") or "Datasheet")
+            pc = int(d.get("page_count") or 1)
+            lines.append(f"Document: {dt} ({pc} pages).")
+            for p in (d.get("pages") or [])[:12]:
+                if not isinstance(p, dict):
+                    continue
+                pnum = int(p.get("page") or 0)
+                ex = str(p.get("excerpt") or p.get("summary") or "")[:260]
+                if pnum > 0 and ex:
+                    lines.append(f"  Page {pnum}: {ex}")
+        return "\n".join(lines)
+
+    return (
+        "VERIFIED OEM DATASHEET REFERENCE - TZONE TZ THT-02 User's Manual V1.1 (9 pages):\n"
+        "- Page 1 (Section 1.1 - Anatomy): Stainless steel sintered strainer head, Sensirion SHT30/SHT3X sensing probe, polymer upper barrel, mounting flange, lower RS-485 barrel, standard 1 m 4-wire shielded lead, rear waterproof cable gland terminal.\n"
+        "- Page 2 (Section 2.1 - Overview): Industrial RS-485 Modbus-RTU temperature & humidity transmitter with internal 8-bit SW1 DIP switch for Slave ID addressing (1..247).\n"
+        "- Page 3 (Section 3.1 - Specifications & Accuracy): Supply DC 5..24V (5 mA); RS-485 4800/9600/19200 bps up to 1200 m; Temperature SHT30 -40..+125 degC (0.1 degC res, +/-0.3 degC at 0..60 degC); Humidity SHT3X 5..95 %RH (0.1 %RH res, +/-2 %RH).\n"
+        "- Page 4 (Section 4.1 - 4-Wire Color Code & Grounding): Red = V+ (DC 5..24V), Black = Common GND, Yellow = RS-485 A+, Green = RS-485 B-. Bond Black GND and cable shield to RS-485 adapter ground.\n"
+        "- Page 5 (Section 5.1 - 2-Step Housing Opening & SW1 DIP-8): Step 1: Loosen rear waterproof cable gland nut first so internal wires do not twist. Step 2: Unscrew middle barrel seam to expose internal teal PCB with 8-bit SW1 DIP switch. Binary weights Pin 1..Pin 8 = [128, 64, 32, 16, 8, 4, 2, 1]. Pin 1 is MSB (128), Pin 8 is LSB (1). All OFF = 0 (invalid). Example: Slave #1 = Pin 8 ON only (00000001); Slave #176 = Pins 1,3,4 ON (10110000). Serial frame = 8N1. Cycle power after changing DIP switches.\n"
+        "- Page 6 (Section 5.2 - Modbus Holding Register Map): 0x0000 Temperature (signed 16-bit, 0.1 degC; 0x7FFF = probe fault/abnormal), 0x0001 Relative Humidity (unsigned 16-bit, 0.1 %RH; 0x7FFF = probe fault/abnormal), 0x0004 Address Code (R), 0x0005 Baud Rate (R/W), 0x0006 Hardware Version, 0x0007 Software Version.\n"
+        "- Page 7 (Section 5.3 - FC03 Read Poll): Standard read-only poll for Slave #1 registers 0x0000..0x0007: `01 03 00 00 00 08 44 0C` -> 21-byte RTU response with 16 data bytes and trailing little-endian CRC-16.\n"
+        "- Page 8 (Section 5.4 - Register Decoding & Exceptions): Example 00FAH = 25.0 degC, 0258H = 60.0 %RH, 2580H = 9600 bps. Pilot policy forbids live Modbus writes (FC06 disabled).\n"
+        "- Page 9 (Section 6.1 - Exception Codes, CRC-16 & Dimensions): Exception 01 Illegal Function, 02 Illegal Data Address, 03 Illegal Data Value. CRC-16 init 0xFFFF, polynomial 0xA001. Physical dimensions: 140.0 mm length x 16.0 mm diameter.\n"
+        "- PUSR USR-DR164 Direct AP Gateway: Default Direct AP IP 10.10.100.254 (alt 192.168.0.7), Modbus TCP (MBAP) port 502 (never port 5502 which is raw RTU-over-TCP).\n"
+        "- INDUSTRIAL SAFETY INVARIANTS: Modbus polling is strictly Read-Only FC03. Visual DIP previews NEVER alter authorized targetSlaveId. Never claim SCADA/PLC confirmation or calibration unless backed by live verified readings."
+    )

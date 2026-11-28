@@ -25,6 +25,7 @@
 		A100001C26B1000100000001 /* FieldScanPackageStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200001E26B1000100000001 /* FieldScanPackageStore.swift */; };
 		A100001D26B1000100000001 /* FieldScanCatalogClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200001F26B1000100000001 /* FieldScanCatalogClient.swift */; };
 		A100001E26B1000100000001 /* FieldScanCopilotRegistry.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200002026B1000100000001 /* FieldScanCopilotRegistry.swift */; };
+		A100001F26B1000100000001 /* FieldScanKokoroEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200002126B1000100000001 /* FieldScanKokoroEngine.swift */; };
 		A100001A26B1000100000001 /* libsqlite3.tbd in Frameworks */ = {isa = PBXBuildFile; fileRef = A200001A26B1000100000001 /* libsqlite3.tbd */; };
 		A100000826B1000100000001 /* BundleResources in Resources */ = {isa = PBXBuildFile; fileRef = A200000826B1000100000001 /* BundleResources */; };
 		A100001026B1000100000001 /* libggml-base.0.dylib in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = A200001026B1000100000001 /* libggml-base.0.dylib */; settings = {ATTRIBUTES = (CodeSignOnCopy, ); }; };
@@ -82,6 +83,7 @@
 		A200001E26B1000100000001 /* FieldScanPackageStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FieldScanPackageStore.swift; sourceTree = "<group>"; };
 		A200001F26B1000100000001 /* FieldScanCatalogClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FieldScanCatalogClient.swift; sourceTree = "<group>"; };
 		A200002026B1000100000001 /* FieldScanCopilotRegistry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FieldScanCopilotRegistry.swift; sourceTree = "<group>"; };
+		A200002126B1000100000001 /* FieldScanKokoroEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FieldScanKokoroEngine.swift; sourceTree = "<group>"; };
 		A200001A26B1000100000001 /* libsqlite3.tbd */ = {isa = PBXFileReference; lastKnownFileType = "sourcecode.text-based-dylib-definition"; name = libsqlite3.tbd; path = usr/lib/libsqlite3.tbd; sourceTree = SDKROOT; };
 		A200000826B1000100000001 /* BundleResources */ = {isa = PBXFileReference; lastKnownFileType = folder; path = BundleResources; sourceTree = "<group>"; };
 		A200000926B1000100000001 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
@@ -141,6 +143,7 @@
 				A200001E26B1000100000001 /* FieldScanPackageStore.swift */,
 				A200001F26B1000100000001 /* FieldScanCatalogClient.swift */,
 				A200002026B1000100000001 /* FieldScanCopilotRegistry.swift */,
+				A200002126B1000100000001 /* FieldScanKokoroEngine.swift */,
 				A200001A26B1000100000001 /* libsqlite3.tbd */,
 				A200000826B1000100000001 /* BundleResources */,
 				A200001026B1000100000001 /* libggml-base.0.dylib */,
@@ -253,6 +256,7 @@
 				A100001C26B1000100000001 /* FieldScanPackageStore.swift in Sources */,
 				A100001D26B1000100000001 /* FieldScanCatalogClient.swift in Sources */,
 				A100001E26B1000100000001 /* FieldScanCopilotRegistry.swift in Sources */,
+				A100001F26B1000100000001 /* FieldScanKokoroEngine.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -269,13 +273,13 @@
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				GCC_NO_COMMON_BLOCKS = YES;
-				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_OPTIMIZATION_LEVEL = s;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				ONLY_ACTIVE_ARCH = YES;
 				SDKROOT = iphoneos;
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
-				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
 				SWIFT_VERSION = 5.0;
 			};
 			name = Debug;
@@ -324,7 +328,7 @@
 				SUPPORTS_MACCATALYST = NO;
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_VERSION = 5.0;
-				TARGETED_DEVICE_FAMILY = 2;
+				TARGETED_DEVICE_FAMILY = "1,2";
 			};
 			name = Debug;
 		};
@@ -351,7 +355,7 @@
 				SUPPORTS_MACCATALYST = NO;
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_VERSION = 5.0;
-				TARGETED_DEVICE_FAMILY = 2;
+				TARGETED_DEVICE_FAMILY = "1,2";
 			};
 			name = Release;
 		};

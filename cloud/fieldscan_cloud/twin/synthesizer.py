@@ -12,6 +12,7 @@ ZERO HARDCODING PER SENSOR:
 from __future__ import annotations
 
 import base64
+from collections.abc import Iterator
 from dataclasses import dataclass
 from io import BytesIO
 import json
@@ -321,6 +322,9 @@ class VlmClient:
         history: list[dict[str, str]] | None = None,
         image_paths: list[Path] | None = None,
         encoded_images: list[tuple[str, str]] | None = None,
+        cached_context: str | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        enable_prompt_caching: bool = True,
         max_tokens: int = 512,
         temperature: float = 0.2,
     ) -> dict[str, Any]:
@@ -333,10 +337,53 @@ class VlmClient:
             user_prompt=user_prompt,
             history=list(history or []),
             encoded_images=imgs,
+            cached_context=cached_context,
+            tools=tools,
+            enable_prompt_caching=enable_prompt_caching,
             max_tokens=max_tokens,
             temperature=temperature,
             json_mode=False,
         )
+
+    @staticmethod
+    def _normalize_tool_defs(tools: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+        if not tools:
+            return []
+        normalized: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for raw in tools:
+            if not isinstance(raw, dict):
+                continue
+            raw_name = str(raw.get("name") or raw.get("id") or "").strip()
+            if not raw_name:
+                continue
+            safe_name = re.sub(r"[^a-zA-Z0-9_-]", "_", raw_name.replace(".", "__"))[:64]
+            if not safe_name or safe_name in seen:
+                continue
+            seen.add(safe_name)
+            desc = str(raw.get("description") or f"Execute FieldScan action {raw_name}").strip()[:512]
+            schema = raw.get("input_schema") or raw.get("parameters") or {"type": "object", "properties": {}}
+            if not isinstance(schema, dict):
+                schema = {"type": "object", "properties": {}}
+            schema_clean = dict(schema)
+            schema_clean.setdefault("type", "object")
+            schema_clean.setdefault("properties", {})
+            normalized.append(
+                {
+                    "name": safe_name,
+                    "original_name": raw_name,
+                    "description": desc,
+                    "input_schema": schema_clean,
+                }
+            )
+        return normalized
+
+    @staticmethod
+    def _is_mantle_anthropic_model(provider: str, model: str) -> bool:
+        if provider != "bedrock_mantle":
+            return False
+        low = model.strip().lower()
+        return low.startswith("anthropic.") or ".anthropic." in low
 
     def _invoke_multimodal(
         self,
@@ -345,17 +392,24 @@ class VlmClient:
         user_prompt: str,
         history: list[dict[str, str]],
         encoded_images: list[tuple[str, str]],
+        cached_context: str | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        enable_prompt_caching: bool = True,
         max_tokens: int,
         temperature: float,
         json_mode: bool,
     ) -> dict[str, Any]:
-        if self.provider == "bedrock_mantle" and self.model.lower().startswith("anthropic."):
+        norm_tools = self._normalize_tool_defs(tools)
+        if self._is_mantle_anthropic_model(self.provider, self.model):
             return self._record_usage(
                 self._call_anthropic(
                     system_prompt,
                     user_prompt,
                     history,
                     encoded_images,
+                    cached_context=cached_context,
+                    tools=norm_tools,
+                    enable_prompt_caching=enable_prompt_caching,
                     max_tokens=max_tokens,
                     temperature=temperature,
                     api_url=_resolve_mantle_anthropic_url(self.api_url),
@@ -370,6 +424,8 @@ class VlmClient:
                     user_prompt,
                     history,
                     encoded_images,
+                    cached_context=cached_context,
+                    tools=norm_tools,
                     max_tokens=max_tokens,
                     temperature=temperature,
                     json_mode=json_mode,
@@ -383,6 +439,9 @@ class VlmClient:
                     user_prompt,
                     history,
                     encoded_images,
+                    cached_context=cached_context,
+                    tools=norm_tools,
+                    enable_prompt_caching=enable_prompt_caching,
                     max_tokens=max_tokens,
                     temperature=temperature,
                 ),
@@ -395,6 +454,8 @@ class VlmClient:
                     user_prompt,
                     history,
                     encoded_images,
+                    cached_context=cached_context,
+                    tools=norm_tools,
                     max_tokens=max_tokens,
                     temperature=temperature,
                     json_mode=json_mode,
@@ -408,12 +469,91 @@ class VlmClient:
                     user_prompt,
                     history,
                     encoded_images,
+                    cached_context=cached_context,
+                    tools=norm_tools,
+                    enable_prompt_caching=enable_prompt_caching,
                     max_tokens=max_tokens,
                     temperature=temperature,
                 ),
                 json_mode=json_mode,
             )
         raise VlmSynthesisError("VLM_UNSUPPORTED_PROVIDER", f"Unsupported VLM provider: {self.provider!r}")
+
+    def stream_chat(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        history: list[dict[str, str]] | None = None,
+        encoded_images: list[tuple[str, str]] | None = None,
+        cached_context: str | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        enable_prompt_caching: bool = True,
+        max_tokens: int = 512,
+        temperature: float = 0.2,
+    ) -> Iterator[dict[str, Any]]:
+        """Yield incremental streaming deltas (`delta`, `tool_call`, `done`) for low-latency clause TTS."""
+        hist = list(history or [])
+        imgs = list(encoded_images or [])
+        norm_tools = self._normalize_tool_defs(tools)
+
+        # Native SSE streaming for Anthropic / Bedrock Mantle Anthropic & OpenAI-compatible endpoints
+        if self.provider == "anthropic" or self._is_mantle_anthropic_model(self.provider, self.model):
+            yield from self._stream_anthropic(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                history=hist,
+                encoded_images=imgs,
+                cached_context=cached_context,
+                tools=norm_tools,
+                enable_prompt_caching=enable_prompt_caching,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                api_url=_resolve_mantle_anthropic_url(self.api_url) if self.provider == "bedrock_mantle" else self.api_url,
+                use_bearer_auth=(self.provider == "bedrock_mantle"),
+            )
+            return
+
+        if self.provider in {"openai_compatible", "bedrock_mantle"}:
+            yield from self._stream_openai_compatible(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                history=hist,
+                encoded_images=imgs,
+                cached_context=cached_context,
+                tools=norm_tools,
+                max_tokens=max_tokens,
+                temperature=temperature,
+            )
+            return
+
+        # Uniform clause-streaming wrapper for non-SSE protocols (e.g. Bedrock Converse / Gemini)
+        res = self.generate_chat(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            history=hist,
+            encoded_images=imgs,
+            cached_context=cached_context,
+            tools=tools,
+            enable_prompt_caching=enable_prompt_caching,
+            max_tokens=max_tokens,
+            temperature=temperature,
+        )
+        reply_text = str(res.get("reply_text") or "")
+        for clause in [c for c in re.split(r"(?<=[.!?;:])\s+", reply_text) if c]:
+            yield {"type": "delta", "text": clause + " "}
+        for tc in res.get("tool_calls") or []:
+            yield {"type": "tool_call", "tool_call": tc}
+        yield {
+            "type": "done",
+            "reply_text": reply_text,
+            "tool_calls": list(res.get("tool_calls") or []),
+            "model": str(res.get("model") or self.model),
+            "provider": str(res.get("provider") or self.provider),
+            "usage": res.get("usage"),
+            "cached_tokens": int(res.get("cached_tokens") or 0),
+            "cache_creation_tokens": int(res.get("cache_creation_tokens") or 0),
+        }
 
     def _post_raw(self, url: str, *, headers: dict[str, str], payload: dict[str, Any]) -> httpx.Response:
         try:
@@ -448,14 +588,20 @@ class VlmClient:
         history: list[dict[str, str]],
         encoded_images: list[tuple[str, str]],
         *,
+        cached_context: str | None = None,
+        tools: list[dict[str, Any]] | None = None,
         max_tokens: int,
         temperature: float,
         json_mode: bool,
     ) -> dict[str, Any]:
+        full_system = system_prompt.strip()
+        if cached_context and cached_context.strip():
+            full_system = (full_system + "\n\n" + cached_context.strip()).strip()
+
         def _build_messages(imgs: list[tuple[str, str]]) -> list[dict[str, Any]]:
             msgs: list[dict[str, Any]] = []
-            if system_prompt.strip():
-                msgs.append({"role": "system", "content": system_prompt})
+            if full_system:
+                msgs.append({"role": "system", "content": full_system})
             for turn in history:
                 role = turn.get("role", "")
                 content = str(turn.get("content", "")).strip()
@@ -482,6 +628,19 @@ class VlmClient:
         }
         if json_mode:
             payload["response_format"] = {"type": "json_object"}
+        if tools:
+            payload["tools"] = [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": t["name"],
+                        "description": t["description"],
+                        "parameters": t["input_schema"],
+                    },
+                }
+                for t in tools
+            ]
+            payload["tool_choice"] = "auto"
 
         url = _normalize_openai_chat_url(self.api_url)
         headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
@@ -516,6 +675,9 @@ class VlmClient:
             elif not adjusted and "temperature" in payload and "temperature" in err_lower:
                 payload = {k: v for k, v in payload.items() if k != "temperature"}
                 adjusted = True
+            elif not adjusted and "tools" in payload and ("tool" in err_lower or "function" in err_lower):
+                payload = {k: v for k, v in payload.items() if k not in {"tools", "tool_choice"}}
+                adjusted = True
             if not adjusted:
                 break
             resp = self._post_raw(url, headers=headers, payload=payload)
@@ -524,30 +686,92 @@ class VlmClient:
         choices = data.get("choices") or []
         if not choices or not isinstance(choices[0], dict):
             raise VlmSynthesisError("VLM_EMPTY_RESPONSE", "OpenAI-compatible response missing choices")
-        content = choices[0].get("message", {}).get("content", "")
+        msg_obj = choices[0].get("message", {}) or {}
+        content = msg_obj.get("content") or ""
         if isinstance(content, list):
             text = "\n".join(str(item.get("text", "")) for item in content if isinstance(item, dict) and "text" in item)
         else:
             text = str(content)
         text = text.strip()
-        if not text:
+
+        parsed_tool_calls: list[dict[str, Any]] = []
+        for raw_tc in msg_obj.get("tool_calls") or []:
+            if not isinstance(raw_tc, dict):
+                continue
+            fn = raw_tc.get("function") or {}
+            tname = str(fn.get("name") or "").strip()
+            if not tname:
+                continue
+            raw_args = fn.get("arguments")
+            args_obj: dict[str, Any] = {}
+            if isinstance(raw_args, dict):
+                args_obj = raw_args
+            elif isinstance(raw_args, str) and raw_args.strip():
+                try:
+                    dec = json.loads(raw_args)
+                    if isinstance(dec, dict):
+                        args_obj = dec
+                except json.JSONDecodeError:
+                    args_obj = {}
+            parsed_tool_calls.append(
+                {
+                    "id": str(raw_tc.get("id") or f"call_{len(parsed_tool_calls) + 1}"),
+                    "name": tname,
+                    "arguments": args_obj,
+                }
+            )
+
+        if not text and not parsed_tool_calls:
             raise VlmSynthesisError("VLM_EMPTY_RESPONSE", "OpenAI-compatible response returned empty text")
 
         usage_raw = data.get("usage")
         usage: dict[str, int] | None = None
+        cached_tokens = 0
         if isinstance(usage_raw, dict):
             usage = {
                 k: int(usage_raw[k])
                 for k in ("prompt_tokens", "completion_tokens", "total_tokens")
                 if isinstance(usage_raw.get(k), (int, float))
             } or None
+            details = usage_raw.get("prompt_tokens_details")
+            if isinstance(details, dict) and isinstance(details.get("cached_tokens"), (int, float)):
+                cached_tokens = int(details["cached_tokens"])
+            elif isinstance(usage_raw.get("cached_tokens"), (int, float)):
+                cached_tokens = int(usage_raw["cached_tokens"])
 
         return {
             "reply_text": text,
+            "tool_calls": parsed_tool_calls,
             "model": str(data.get("model") or self.model),
             "provider": self.provider,
             "usage": usage,
+            "cached_tokens": cached_tokens,
+            "cache_creation_tokens": 0,
         }
+
+    @staticmethod
+    def _is_claude5_or_no_temp_model(model: str) -> bool:
+        low = model.strip().lower()
+        return any(
+            tok in low
+            for tok in (
+                "claude-haiku-5",
+                "claude-sonnet-5",
+                "claude-opus-5",
+                "claude-fable-5",
+                "claude-opus-4-7",
+                "claude-opus-4-8",
+            )
+        )
+
+    @staticmethod
+    def _default_claude5_thinking_type(model: str) -> str | None:
+        low = model.strip().lower()
+        if "claude-haiku-5" in low:
+            return "disabled"
+        if any(k in low for k in ("claude-sonnet-5", "claude-opus-5", "claude-fable-5")):
+            return "between_tools"
+        return None
 
     def _call_bedrock_converse(
         self,
@@ -556,6 +780,9 @@ class VlmClient:
         history: list[dict[str, str]],
         encoded_images: list[tuple[str, str]],
         *,
+        cached_context: str | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        enable_prompt_caching: bool = True,
         max_tokens: int,
         temperature: float,
     ) -> dict[str, Any]:
@@ -579,29 +806,128 @@ class VlmClient:
         user_blocks.append({"text": user_prompt})
         messages.append({"role": "user", "content": user_blocks})
 
-        payload: dict[str, Any] = {
-            "messages": messages,
-            "inferenceConfig": {
-                "maxTokens": max_tokens,
-                "temperature": temperature,
-            },
-        }
-        if system_prompt.strip():
-            payload["system"] = [{"text": system_prompt}]
+        is_claude5 = self._is_claude5_or_no_temp_model(self.model)
+
+        def _build_payload(
+            *,
+            with_cache_points: bool,
+            with_tools: bool,
+            with_temperature: bool,
+            thinking_type: str | None,
+        ) -> dict[str, Any]:
+            inf_cfg: dict[str, Any] = {"maxTokens": max_tokens}
+            if with_temperature:
+                inf_cfg["temperature"] = temperature
+            pl: dict[str, Any] = {
+                "messages": messages,
+                "inferenceConfig": inf_cfg,
+            }
+            if thinking_type:
+                pl["additionalModelRequestFields"] = {"thinking": {"type": thinking_type}}
+            sys_blocks: list[dict[str, Any]] = []
+            if system_prompt.strip():
+                sys_blocks.append({"text": system_prompt.strip()})
+            if cached_context and cached_context.strip():
+                sys_blocks.append({"text": cached_context.strip()})
+            if sys_blocks:
+                if with_cache_points:
+                    sys_blocks.append({"cachePoint": {"type": "default"}})
+                pl["system"] = sys_blocks
+
+            if with_tools and tools:
+                tool_entries: list[dict[str, Any]] = [
+                    {
+                        "toolSpec": {
+                            "name": t["name"],
+                            "description": t["description"],
+                            "inputSchema": {"json": t["input_schema"]},
+                        }
+                    }
+                    for t in tools
+                ]
+                if with_cache_points:
+                    tool_entries.append({"cachePoint": {"type": "default"}})
+                pl["toolConfig"] = {"tools": tool_entries}
+            return pl
 
         url = _resolve_bedrock_converse_url(self.api_url, self.model)
-        data = self._post(
+        headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
+        use_cache = bool(enable_prompt_caching)
+        use_tools = bool(tools)
+        use_temp = not is_claude5
+        thinking_type = self._default_claude5_thinking_type(self.model)
+        resp = self._post_raw(
             url,
-            headers={"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"},
-            payload=payload,
+            headers=headers,
+            payload=_build_payload(
+                with_cache_points=use_cache,
+                with_tools=use_tools,
+                with_temperature=use_temp,
+                thinking_type=thinking_type,
+            ),
         )
+        for _ in range(4):
+            if resp.status_code != 400:
+                break
+            err_low = resp.text.lower()
+            changed = False
+            if use_temp and "temperature" in err_low:
+                use_temp = False
+                changed = True
+            elif thinking_type == "disabled" and "between_tools" in err_low:
+                thinking_type = "between_tools"
+                changed = True
+            elif thinking_type is not None and ("thinking" in err_low or "additionalmodelrequestfields" in err_low):
+                thinking_type = None
+                changed = True
+            elif use_cache and ("cache" in err_low or "cachepoint" in err_low):
+                use_cache = False
+                changed = True
+            elif use_tools and "tool" in err_low:
+                use_tools = False
+                changed = True
+            if not changed:
+                break
+            resp = self._post_raw(
+                url,
+                headers=headers,
+                payload=_build_payload(
+                    with_cache_points=use_cache,
+                    with_tools=use_tools,
+                    with_temperature=use_temp,
+                    thinking_type=thinking_type,
+                ),
+            )
+
+        data = self._parse_response(resp)
         out_blocks = data.get("output", {}).get("message", {}).get("content", [])
-        text = "\n".join(str(b.get("text", "")) for b in out_blocks if isinstance(b, dict) and "text" in b).strip()
-        if not text:
+        text_parts: list[str] = []
+        parsed_tool_calls: list[dict[str, Any]] = []
+        for b in out_blocks:
+            if not isinstance(b, dict):
+                continue
+            if "text" in b and b.get("text") is not None:
+                text_parts.append(str(b["text"]))
+            elif isinstance(b.get("toolUse"), dict):
+                tu = b["toolUse"]
+                tname = str(tu.get("name") or "").strip()
+                if tname:
+                    parsed_tool_calls.append(
+                        {
+                            "id": str(tu.get("toolUseId") or f"call_{len(parsed_tool_calls) + 1}"),
+                            "name": tname,
+                            "arguments": tu.get("input") if isinstance(tu.get("input"), dict) else {},
+                        }
+                    )
+
+        text = "\n".join(text_parts).strip()
+        if not text and not parsed_tool_calls:
             raise VlmSynthesisError("VLM_EMPTY_RESPONSE", "Bedrock Converse response returned empty text")
 
         usage_raw = data.get("usage")
         usage: dict[str, int] | None = None
+        cached_tokens = 0
+        cache_creation_tokens = 0
         if isinstance(usage_raw, dict):
             mapped: dict[str, int] = {}
             if isinstance(usage_raw.get("inputTokens"), (int, float)):
@@ -610,13 +936,22 @@ class VlmClient:
                 mapped["completion_tokens"] = int(usage_raw["outputTokens"])
             if isinstance(usage_raw.get("totalTokens"), (int, float)):
                 mapped["total_tokens"] = int(usage_raw["totalTokens"])
+            if isinstance(usage_raw.get("cacheReadInputTokens"), (int, float)):
+                cached_tokens = int(usage_raw["cacheReadInputTokens"])
+                mapped["cached_tokens"] = cached_tokens
+            if isinstance(usage_raw.get("cacheWriteInputTokens"), (int, float)):
+                cache_creation_tokens = int(usage_raw["cacheWriteInputTokens"])
+                mapped["cache_creation_tokens"] = cache_creation_tokens
             usage = mapped or None
 
         return {
             "reply_text": text,
+            "tool_calls": parsed_tool_calls,
             "model": self.model,
             "provider": self.provider,
             "usage": usage,
+            "cached_tokens": cached_tokens,
+            "cache_creation_tokens": cache_creation_tokens,
         }
 
     def _call_gemini(
@@ -626,6 +961,8 @@ class VlmClient:
         history: list[dict[str, str]],
         encoded_images: list[tuple[str, str]],
         *,
+        cached_context: str | None = None,
+        tools: list[dict[str, Any]] | None = None,
         max_tokens: int,
         temperature: float,
         json_mode: bool,
@@ -657,8 +994,24 @@ class VlmClient:
             "contents": contents,
             "generationConfig": gen_cfg,
         }
-        if system_prompt.strip():
-            payload["systemInstruction"] = {"parts": [{"text": system_prompt}]}
+        full_sys = system_prompt.strip()
+        if cached_context and cached_context.strip():
+            full_sys = (full_sys + "\n\n" + cached_context.strip()).strip()
+        if full_sys:
+            payload["systemInstruction"] = {"parts": [{"text": full_sys}]}
+        if tools:
+            payload["tools"] = [
+                {
+                    "functionDeclarations": [
+                        {
+                            "name": t["name"],
+                            "description": t["description"],
+                            "parameters": t["input_schema"],
+                        }
+                        for t in tools
+                    ]
+                }
+            ]
 
         url = self.api_url
         if "{model}" in url:
@@ -673,11 +1026,25 @@ class VlmClient:
             raise VlmSynthesisError("VLM_EMPTY_RESPONSE", "Gemini response missing candidates")
         resp_parts = candidates[0].get("content", {}).get("parts", [])
         text = "\n".join(str(p.get("text", "")) for p in resp_parts if isinstance(p, dict) and "text" in p).strip()
-        if not text:
+        parsed_tool_calls: list[dict[str, Any]] = []
+        for p in resp_parts:
+            if isinstance(p, dict) and isinstance(p.get("functionCall"), dict):
+                fc = p["functionCall"]
+                tname = str(fc.get("name") or "").strip()
+                if tname:
+                    parsed_tool_calls.append(
+                        {
+                            "id": f"call_{len(parsed_tool_calls) + 1}",
+                            "name": tname,
+                            "arguments": fc.get("args") if isinstance(fc.get("args"), dict) else {},
+                        }
+                    )
+        if not text and not parsed_tool_calls:
             raise VlmSynthesisError("VLM_EMPTY_RESPONSE", "Gemini response returned empty text")
 
         usage_raw = data.get("usageMetadata")
         usage: dict[str, int] | None = None
+        cached_tokens = 0
         if isinstance(usage_raw, dict):
             mapped: dict[str, int] = {}
             if isinstance(usage_raw.get("promptTokenCount"), (int, float)):
@@ -686,26 +1053,34 @@ class VlmClient:
                 mapped["completion_tokens"] = int(usage_raw["candidatesTokenCount"])
             if isinstance(usage_raw.get("totalTokenCount"), (int, float)):
                 mapped["total_tokens"] = int(usage_raw["totalTokenCount"])
+            if isinstance(usage_raw.get("cachedContentTokenCount"), (int, float)):
+                cached_tokens = int(usage_raw["cachedContentTokenCount"])
+                mapped["cached_tokens"] = cached_tokens
             usage = mapped or None
 
         return {
             "reply_text": text,
+            "tool_calls": parsed_tool_calls,
             "model": self.model,
             "provider": self.provider,
             "usage": usage,
+            "cached_tokens": cached_tokens,
+            "cache_creation_tokens": 0,
         }
 
-    def _call_anthropic(
+    def _build_anthropic_payload(
         self,
+        *,
         system_prompt: str,
         user_prompt: str,
         history: list[dict[str, str]],
         encoded_images: list[tuple[str, str]],
-        *,
+        cached_context: str | None,
+        tools: list[dict[str, Any]] | None,
+        enable_prompt_caching: bool,
         max_tokens: int,
         temperature: float,
-        api_url: str | None = None,
-        use_bearer_auth: bool = False,
+        stream: bool = False,
     ) -> dict[str, Any]:
         messages: list[dict[str, Any]] = []
         for turn in history:
@@ -728,12 +1103,60 @@ class VlmClient:
         payload: dict[str, Any] = {
             "model": self.model,
             "max_tokens": max_tokens,
-            "temperature": temperature,
             "messages": messages,
         }
-        if system_prompt.strip():
-            payload["system"] = system_prompt
+        if not self._is_claude5_or_no_temp_model(self.model):
+            payload["temperature"] = temperature
+        elif (t_type := self._default_claude5_thinking_type(self.model)) is not None:
+            payload["thinking"] = {"type": t_type}
+        if stream:
+            payload["stream"] = True
 
+        sys_clean = system_prompt.strip()
+        ctx_clean = (cached_context or "").strip()
+        if sys_clean or ctx_clean:
+            if enable_prompt_caching or ctx_clean:
+                sys_blocks: list[dict[str, Any]] = []
+                if sys_clean:
+                    sys_blocks.append({"type": "text", "text": sys_clean})
+                if ctx_clean:
+                    sys_blocks.append({"type": "text", "text": ctx_clean})
+                if enable_prompt_caching and sys_blocks:
+                    # Explicit ephemeral cache breakpoint (compatible with both direct Anthropic & Bedrock!)
+                    sys_blocks[-1]["cache_control"] = {"type": "ephemeral"}
+                payload["system"] = sys_blocks
+            else:
+                payload["system"] = sys_clean
+
+        if tools:
+            tool_defs: list[dict[str, Any]] = [
+                {
+                    "name": t["name"],
+                    "description": t["description"],
+                    "input_schema": t["input_schema"],
+                }
+                for t in tools
+            ]
+            if enable_prompt_caching and tool_defs:
+                tool_defs[-1]["cache_control"] = {"type": "ephemeral"}
+            payload["tools"] = tool_defs
+        return payload
+
+    def _call_anthropic(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        history: list[dict[str, str]],
+        encoded_images: list[tuple[str, str]],
+        *,
+        cached_context: str | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        enable_prompt_caching: bool = True,
+        max_tokens: int,
+        temperature: float,
+        api_url: str | None = None,
+        use_bearer_auth: bool = False,
+    ) -> dict[str, Any]:
         headers = {
             "anthropic-version": "2023-06-01",
             "Content-Type": "application/json",
@@ -743,33 +1166,410 @@ class VlmClient:
         else:
             headers["x-api-key"] = self.api_key
 
-        data = self._post(
-            api_url or self.api_url,
-            headers=headers,
-            payload=payload,
+        target_url = api_url or self.api_url
+        use_cache = bool(enable_prompt_caching)
+        payload = self._build_anthropic_payload(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            history=history,
+            encoded_images=encoded_images,
+            cached_context=cached_context,
+            tools=tools,
+            enable_prompt_caching=use_cache,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            stream=False,
         )
+        resp = self._post_raw(target_url, headers=headers, payload=payload)
+        if resp.status_code == 400 and use_cache and "cache_control" in resp.text.lower():
+            payload = self._build_anthropic_payload(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                history=history,
+                encoded_images=encoded_images,
+                cached_context=cached_context,
+                tools=tools,
+                enable_prompt_caching=False,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                stream=False,
+            )
+            resp = self._post_raw(target_url, headers=headers, payload=payload)
+
+        data = self._parse_response(resp)
         blocks = data.get("content") or []
         text = "\n".join(str(b.get("text", "")) for b in blocks if isinstance(b, dict) and b.get("type") == "text").strip()
-        if not text:
+        parsed_tool_calls: list[dict[str, Any]] = []
+        for b in blocks:
+            if isinstance(b, dict) and b.get("type") == "tool_use":
+                tname = str(b.get("name") or "").strip()
+                if tname:
+                    parsed_tool_calls.append(
+                        {
+                            "id": str(b.get("id") or f"call_{len(parsed_tool_calls) + 1}"),
+                            "name": tname,
+                            "arguments": b.get("input") if isinstance(b.get("input"), dict) else {},
+                        }
+                    )
+        if not text and not parsed_tool_calls:
             raise VlmSynthesisError("VLM_EMPTY_RESPONSE", "Anthropic response returned empty text")
 
         usage_raw = data.get("usage")
         usage: dict[str, int] | None = None
+        cached_tokens = 0
+        cache_creation_tokens = 0
         if isinstance(usage_raw, dict):
             mapped: dict[str, int] = {}
             if isinstance(usage_raw.get("input_tokens"), (int, float)):
                 mapped["prompt_tokens"] = int(usage_raw["input_tokens"])
             if isinstance(usage_raw.get("output_tokens"), (int, float)):
                 mapped["completion_tokens"] = int(usage_raw["output_tokens"])
+            if isinstance(usage_raw.get("cache_read_input_tokens"), (int, float)):
+                cached_tokens = int(usage_raw["cache_read_input_tokens"])
+                mapped["cached_tokens"] = cached_tokens
+            if isinstance(usage_raw.get("cache_creation_input_tokens"), (int, float)):
+                cache_creation_tokens = int(usage_raw["cache_creation_input_tokens"])
+                mapped["cache_creation_tokens"] = cache_creation_tokens
             if "prompt_tokens" in mapped and "completion_tokens" in mapped:
-                mapped["total_tokens"] = mapped["prompt_tokens"] + mapped["completion_tokens"]
+                mapped["total_tokens"] = mapped["prompt_tokens"] + mapped["completion_tokens"] + cached_tokens + cache_creation_tokens
             usage = mapped or None
 
         return {
             "reply_text": text,
+            "tool_calls": parsed_tool_calls,
             "model": str(data.get("model") or self.model),
             "provider": self.provider,
             "usage": usage,
+            "cached_tokens": cached_tokens,
+            "cache_creation_tokens": cache_creation_tokens,
+        }
+
+    def _stream_anthropic(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        history: list[dict[str, str]],
+        encoded_images: list[tuple[str, str]],
+        cached_context: str | None,
+        tools: list[dict[str, Any]],
+        enable_prompt_caching: bool,
+        max_tokens: int,
+        temperature: float,
+        api_url: str,
+        use_bearer_auth: bool,
+    ) -> Iterator[dict[str, Any]]:
+        headers = {
+            "anthropic-version": "2023-06-01",
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream",
+        }
+        if use_bearer_auth:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        else:
+            headers["x-api-key"] = self.api_key
+
+        payload = self._build_anthropic_payload(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            history=history,
+            encoded_images=encoded_images,
+            cached_context=cached_context,
+            tools=tools,
+            enable_prompt_caching=enable_prompt_caching,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            stream=True,
+        )
+
+        text_chunks: list[str] = []
+        active_tools: dict[int, dict[str, Any]] = {}
+        final_tool_calls: list[dict[str, Any]] = []
+        usage: dict[str, int] = {}
+        cached_tokens = 0
+        cache_creation_tokens = 0
+        out_model = self.model
+
+        try:
+            with httpx.Client(timeout=self.timeout_sec, transport=self._transport) as client:
+                with client.stream("POST", api_url, headers=headers, json=payload) as resp:
+                    if resp.status_code == 429:
+                        raise VlmSynthesisError("VLM_RATE_LIMITED", "VLM provider returned HTTP 429")
+                    if resp.status_code in {401, 403}:
+                        raise VlmSynthesisError("VLM_AUTH_ERROR", f"VLM provider rejected credentials (HTTP {resp.status_code})")
+                    if resp.status_code >= 400:
+                        body_txt = resp.read().decode("utf-8", errors="replace")[:300]
+                        raise VlmSynthesisError("VLM_HTTP_ERROR", f"VLM provider returned HTTP {resp.status_code}: {body_txt}")
+
+                    ctype = (resp.headers.get("content-type") or "").lower()
+                    if "text/event-stream" not in ctype:
+                        raw_data = json.loads(resp.read().decode("utf-8"))
+                        blocks = raw_data.get("content") or []
+                        reply_text = "\n".join(str(b.get("text", "")) for b in blocks if isinstance(b, dict) and b.get("type") == "text").strip()
+                        for clause in [c for c in re.split(r"(?<=[.!?;:])\s+", reply_text) if c]:
+                            yield {"type": "delta", "text": clause + " "}
+                        for b in blocks:
+                            if isinstance(b, dict) and b.get("type") == "tool_use":
+                                tc = {"id": str(b.get("id") or "call_1"), "name": str(b.get("name") or ""), "arguments": b.get("input") or {}}
+                                final_tool_calls.append(tc)
+                                yield {"type": "tool_call", "tool_call": tc}
+                        u_raw = raw_data.get("usage") or {}
+                        pt = int(u_raw.get("input_tokens", 0) or 0)
+                        ct = int(u_raw.get("output_tokens", 0) or 0)
+                        cached_tokens = int(u_raw.get("cache_read_input_tokens", 0) or 0)
+                        cache_creation_tokens = int(u_raw.get("cache_creation_input_tokens", 0) or 0)
+                        usage_out = {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct + cached_tokens + cache_creation_tokens, "cached_tokens": cached_tokens, "cache_creation_tokens": cache_creation_tokens}
+                        self._record_usage({"model": str(raw_data.get("model") or self.model), "usage": usage_out}, json_mode=False)
+                        yield {"type": "done", "reply_text": reply_text, "tool_calls": final_tool_calls, "model": str(raw_data.get("model") or self.model), "provider": self.provider, "usage": usage_out, "cached_tokens": cached_tokens, "cache_creation_tokens": cache_creation_tokens}
+                        return
+
+                    for line in resp.iter_lines():
+                        if not line or not line.startswith("data:"):
+                            continue
+                        raw_ev = line[5:].strip()
+                        if not raw_ev or raw_ev == "[DONE]":
+                            continue
+                        try:
+                            ev = json.loads(raw_ev)
+                        except json.JSONDecodeError:
+                            continue
+                        etype = str(ev.get("type") or "")
+                        if etype == "message_start":
+                            msg = ev.get("message") or {}
+                            if msg.get("model"):
+                                out_model = str(msg["model"])
+                            u0 = msg.get("usage") or {}
+                            if isinstance(u0.get("input_tokens"), (int, float)):
+                                usage["prompt_tokens"] = int(u0["input_tokens"])
+                            if isinstance(u0.get("cache_read_input_tokens"), (int, float)):
+                                cached_tokens = int(u0["cache_read_input_tokens"])
+                                usage["cached_tokens"] = cached_tokens
+                            if isinstance(u0.get("cache_creation_input_tokens"), (int, float)):
+                                cache_creation_tokens = int(u0["cache_creation_input_tokens"])
+                                usage["cache_creation_tokens"] = cache_creation_tokens
+                        elif etype == "content_block_start":
+                            idx = int(ev.get("index", 0))
+                            cb = ev.get("content_block") or {}
+                            if cb.get("type") == "tool_use":
+                                active_tools[idx] = {
+                                    "id": str(cb.get("id") or f"call_{idx + 1}"),
+                                    "name": str(cb.get("name") or ""),
+                                    "json_buf": "",
+                                }
+                        elif etype == "content_block_delta":
+                            idx = int(ev.get("index", 0))
+                            delta = ev.get("delta") or {}
+                            if delta.get("type") == "text_delta" and delta.get("text"):
+                                piece = str(delta["text"])
+                                text_chunks.append(piece)
+                                yield {"type": "delta", "text": piece}
+                            elif delta.get("type") == "input_json_delta" and idx in active_tools:
+                                active_tools[idx]["json_buf"] += str(delta.get("partial_json") or "")
+                        elif etype == "content_block_stop":
+                            idx = int(ev.get("index", 0))
+                            if idx in active_tools:
+                                entry = active_tools.pop(idx)
+                                args_obj: dict[str, Any] = {}
+                                if entry["json_buf"].strip():
+                                    try:
+                                        dec = json.loads(entry["json_buf"])
+                                        if isinstance(dec, dict):
+                                            args_obj = dec
+                                    except json.JSONDecodeError:
+                                        args_obj = {}
+                                tc = {"id": entry["id"], "name": entry["name"], "arguments": args_obj}
+                                if tc["name"]:
+                                    final_tool_calls.append(tc)
+                                    yield {"type": "tool_call", "tool_call": tc}
+                        elif etype == "message_delta":
+                            u1 = ev.get("usage") or {}
+                            if isinstance(u1.get("output_tokens"), (int, float)):
+                                usage["completion_tokens"] = int(u1["output_tokens"])
+        except VlmSynthesisError:
+            raise
+        except httpx.HTTPError as exc:
+            raise VlmSynthesisError("VLM_NETWORK_ERROR", f"VLM stream failed: {exc.__class__.__name__}") from exc
+
+        reply_text = "".join(text_chunks).strip()
+        if "prompt_tokens" in usage or "completion_tokens" in usage:
+            usage["total_tokens"] = usage.get("prompt_tokens", 0) + usage.get("completion_tokens", 0) + cached_tokens + cache_creation_tokens
+        usage_out_opt = usage or None
+        self._record_usage({"model": out_model, "usage": usage_out_opt}, json_mode=False)
+        yield {
+            "type": "done",
+            "reply_text": reply_text,
+            "tool_calls": final_tool_calls,
+            "model": out_model,
+            "provider": self.provider,
+            "usage": usage_out_opt,
+            "cached_tokens": cached_tokens,
+            "cache_creation_tokens": cache_creation_tokens,
+        }
+
+    def _stream_openai_compatible(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        history: list[dict[str, str]],
+        encoded_images: list[tuple[str, str]],
+        cached_context: str | None,
+        tools: list[dict[str, Any]],
+        max_tokens: int,
+        temperature: float,
+    ) -> Iterator[dict[str, Any]]:
+        full_system = system_prompt.strip()
+        if cached_context and cached_context.strip():
+            full_system = (full_system + "\n\n" + cached_context.strip()).strip()
+        msgs: list[dict[str, Any]] = []
+        if full_system:
+            msgs.append({"role": "system", "content": full_system})
+        for turn in history:
+            role = turn.get("role", "")
+            content = str(turn.get("content", "")).strip()
+            if role in {"user", "assistant"} and content:
+                msgs.append({"role": role, "content": content})
+        if encoded_images:
+            u_blocks: list[dict[str, Any]] = [{"type": "text", "text": user_prompt}]
+            for mime, b64 in encoded_images:
+                u_blocks.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}})
+            msgs.append({"role": "user", "content": u_blocks})
+        else:
+            msgs.append({"role": "user", "content": user_prompt})
+
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "messages": msgs,
+            "stream": True,
+        }
+        if tools:
+            payload["tools"] = [
+                {"type": "function", "function": {"name": t["name"], "description": t["description"], "parameters": t["input_schema"]}}
+                for t in tools
+            ]
+            payload["tool_choice"] = "auto"
+
+        url = _normalize_openai_chat_url(self.api_url)
+        headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json", "Accept": "text/event-stream"}
+        text_chunks: list[str] = []
+        tc_acc: dict[int, dict[str, str]] = {}
+        usage: dict[str, int] | None = None
+        cached_tokens = 0
+        out_model = self.model
+
+        try:
+            with httpx.Client(timeout=self.timeout_sec, transport=self._transport) as client:
+                with client.stream("POST", url, headers=headers, json=payload) as resp:
+                    if resp.status_code == 429:
+                        raise VlmSynthesisError("VLM_RATE_LIMITED", "VLM provider returned HTTP 429")
+                    if resp.status_code in {401, 403}:
+                        raise VlmSynthesisError("VLM_AUTH_ERROR", f"VLM provider rejected credentials (HTTP {resp.status_code})")
+                    if resp.status_code >= 400:
+                        body_txt = resp.read().decode("utf-8", errors="replace")[:300]
+                        raise VlmSynthesisError("VLM_HTTP_ERROR", f"VLM provider returned HTTP {resp.status_code}: {body_txt}")
+
+                    ctype = (resp.headers.get("content-type") or "").lower()
+                    if "text/event-stream" not in ctype:
+                        res = self.generate_chat(
+                            system_prompt=system_prompt,
+                            user_prompt=user_prompt,
+                            history=history,
+                            encoded_images=encoded_images,
+                            cached_context=cached_context,
+                            tools=tools,
+                            max_tokens=max_tokens,
+                            temperature=temperature,
+                        )
+                        reply_text = str(res.get("reply_text") or "")
+                        for clause in [c for c in re.split(r"(?<=[.!?;:])\s+", reply_text) if c]:
+                            yield {"type": "delta", "text": clause + " "}
+                        for tc in res.get("tool_calls") or []:
+                            yield {"type": "tool_call", "tool_call": tc}
+                        yield {
+                            "type": "done",
+                            "reply_text": reply_text,
+                            "tool_calls": list(res.get("tool_calls") or []),
+                            "model": str(res.get("model") or self.model),
+                            "provider": self.provider,
+                            "usage": res.get("usage"),
+                            "cached_tokens": int(res.get("cached_tokens") or 0),
+                            "cache_creation_tokens": 0,
+                        }
+                        return
+
+                    for line in resp.iter_lines():
+                        if not line or not line.startswith("data:"):
+                            continue
+                        raw_ev = line[5:].strip()
+                        if not raw_ev or raw_ev == "[DONE]":
+                            continue
+                        try:
+                            ev = json.loads(raw_ev)
+                        except json.JSONDecodeError:
+                            continue
+                        if ev.get("model"):
+                            out_model = str(ev["model"])
+                        u_raw = ev.get("usage")
+                        if isinstance(u_raw, dict):
+                            usage = {
+                                k: int(u_raw[k])
+                                for k in ("prompt_tokens", "completion_tokens", "total_tokens")
+                                if isinstance(u_raw.get(k), (int, float))
+                            } or usage
+                            det = u_raw.get("prompt_tokens_details")
+                            if isinstance(det, dict) and isinstance(det.get("cached_tokens"), (int, float)):
+                                cached_tokens = int(det["cached_tokens"])
+                        for ch in ev.get("choices") or []:
+                            delta = ch.get("delta") or {}
+                            if delta.get("content"):
+                                piece = str(delta["content"])
+                                text_chunks.append(piece)
+                                yield {"type": "delta", "text": piece}
+                            for tcd in delta.get("tool_calls") or []:
+                                idx = int(tcd.get("index", 0))
+                                slot = tc_acc.setdefault(idx, {"id": f"call_{idx + 1}", "name": "", "arguments": ""})
+                                if tcd.get("id"):
+                                    slot["id"] = str(tcd["id"])
+                                fn = tcd.get("function") or {}
+                                if fn.get("name"):
+                                    slot["name"] += str(fn["name"])
+                                if fn.get("arguments"):
+                                    slot["arguments"] += str(fn["arguments"])
+        except VlmSynthesisError:
+            raise
+        except httpx.HTTPError as exc:
+            raise VlmSynthesisError("VLM_NETWORK_ERROR", f"VLM stream failed: {exc.__class__.__name__}") from exc
+
+        final_tool_calls: list[dict[str, Any]] = []
+        for idx in sorted(tc_acc):
+            slot = tc_acc[idx]
+            if not slot["name"]:
+                continue
+            args_obj: dict[str, Any] = {}
+            if slot["arguments"].strip():
+                try:
+                    dec = json.loads(slot["arguments"])
+                    if isinstance(dec, dict):
+                        args_obj = dec
+                except json.JSONDecodeError:
+                    args_obj = {}
+            tc = {"id": slot["id"], "name": slot["name"], "arguments": args_obj}
+            final_tool_calls.append(tc)
+            yield {"type": "tool_call", "tool_call": tc}
+
+        reply_text = "".join(text_chunks).strip()
+        self._record_usage({"model": out_model, "usage": usage}, json_mode=False)
+        yield {
+            "type": "done",
+            "reply_text": reply_text,
+            "tool_calls": final_tool_calls,
+            "model": out_model,
+            "provider": self.provider,
+            "usage": usage,
+            "cached_tokens": cached_tokens,
+            "cache_creation_tokens": 0,
         }
 
 

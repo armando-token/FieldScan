@@ -76,6 +76,14 @@ public final class FieldScanRuntimeConfig {
     private let kPinnedTLSFingerprint = "fieldscan.tls.pinned_sha256"
     private let kCloudCatalogBaseURL = "fieldscan.cloud.base_url"
     private let kCloudCatalogSyncEnabled = "fieldscan.cloud.sync_enabled"
+    private let kCloudAssistantEnabled = "fieldscan.cloud.assistant_enabled"
+    private let kCloudAssistantTier = "fieldscan.cloud.assistant_tier"
+    private let kCloudAssistantStreaming = "fieldscan.cloud.assistant_streaming"
+    private let kCloudAssistantTransport = "fieldscan.cloud.assistant_transport"
+    private let kDirectBedrockProvider = "fieldscan.bedrock.direct_provider"
+    private let kDirectBedrockRegion = "fieldscan.bedrock.direct_region"
+    private let kDirectBedrockFastModel = "fieldscan.bedrock.direct_fast_model"
+    private let kDirectBedrockFrontierModel = "fieldscan.bedrock.direct_frontier_model"
 
     public let bundleIdentifier = "com.fieldscan.tht02.ipadm4"
     public let localBackendURL = URL(string: "http://127.0.0.1:8088")!
@@ -149,6 +157,117 @@ public final class FieldScanRuntimeConfig {
         set { defaults.set(newValue, forKey: kCloudCatalogSyncEnabled) }
     }
 
+    /// Opt-in Hybrid Cloud AI assistant (Amazon Bedrock / Anthropic Claude over HTTPS SSE; Option A local voice on iPad).
+    /// Defaults to `false` on fresh install so cold startup remains 100% air-gapped (`M4-BASE-01`).
+    public var cloudAssistantEnabled: Bool {
+        get { defaults.bool(forKey: kCloudAssistantEnabled) }
+        set { defaults.set(newValue, forKey: kCloudAssistantEnabled) }
+    }
+
+    /// Cascade tier preference (`auto` | `fast` | `frontier`). Defaults to `auto` (Fast ~85%, Frontier ~15% on visual ROI/faults).
+    public var cloudAssistantTier: String {
+        get {
+            let raw = (defaults.string(forKey: kCloudAssistantTier) ?? "auto").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return (raw == "fast" || raw == "frontier") ? raw : "auto"
+        }
+        set {
+            let clean = newValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            defaults.set((clean == "fast" || clean == "frontier") ? clean : "auto", forKey: kCloudAssistantTier)
+        }
+    }
+
+    /// Enables incremental clause-by-clause SSE streaming for sub-second local Option A TTS start.
+    public var cloudAssistantStreamingEnabled: Bool {
+        get {
+            if defaults.object(forKey: kCloudAssistantStreaming) == nil { return true }
+            return defaults.bool(forKey: kCloudAssistantStreaming)
+        }
+        set { defaults.set(newValue, forKey: kCloudAssistantStreaming) }
+    }
+
+    /// Transport mode for Hybrid Cloud AI: `"direct_bedrock"` (iPad Keychain -> Amazon Bedrock directly for testing)
+    /// or `"cloud_proxy"` (via FieldScan Cloud FastAPI proxy for production fleets).
+    public var cloudAssistantTransport: String {
+        get {
+            let raw = (defaults.string(forKey: kCloudAssistantTransport) ?? "direct_bedrock").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return raw == "cloud_proxy" ? "cloud_proxy" : "direct_bedrock"
+        }
+        set {
+            let clean = newValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            defaults.set(clean == "cloud_proxy" ? "cloud_proxy" : "direct_bedrock", forKey: kCloudAssistantTransport)
+        }
+    }
+
+    /// Direct Bedrock API dialect: `"bedrock"` (Converse API) or `"bedrock_mantle"` (Mantle Anthropic/OpenAI SSE).
+    public var directBedrockProvider: String {
+        get {
+            let raw = (defaults.string(forKey: kDirectBedrockProvider) ?? "bedrock").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return raw == "bedrock_mantle" ? "bedrock_mantle" : "bedrock"
+        }
+        set {
+            let clean = newValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            defaults.set(clean == "bedrock_mantle" ? "bedrock_mantle" : "bedrock", forKey: kDirectBedrockProvider)
+        }
+    }
+
+    /// AWS region for Direct Bedrock mode (validated lowercase AWS region, e.g. `us-east-1`).
+    public var directBedrockRegion: String {
+        get {
+            let raw = (defaults.string(forKey: kDirectBedrockRegion) ?? "us-east-1").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return raw.range(of: "^[a-z]{2}(?:-[a-z]+)+-\\d+$", options: .regularExpression) != nil ? raw : "us-east-1"
+        }
+        set {
+            let clean = newValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if clean.range(of: "^[a-z]{2}(?:-[a-z]+)+-\\d+$", options: .regularExpression) != nil {
+                defaults.set(clean, forKey: kDirectBedrockRegion)
+            }
+        }
+    }
+
+    /// Fast tier model on Amazon Bedrock (~85% of Cloud turns). Default: Anthropic Claude Haiku 5.5 on Bedrock.
+    public var directBedrockFastModel: String {
+        get {
+            let raw = (defaults.string(forKey: kDirectBedrockFastModel) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return raw.isEmpty ? "us.anthropic.claude-haiku-5-5" : raw
+        }
+        set {
+            defaults.set(newValue.trimmingCharacters(in: .whitespacesAndNewlines), forKey: kDirectBedrockFastModel)
+        }
+    }
+
+    /// Optional Frontier escalation model on Amazon Bedrock (~15% complex visual ROI turns; same Bedrock token).
+    public var directBedrockFrontierModel: String {
+        get {
+            return (defaults.string(forKey: kDirectBedrockFrontierModel) ?? "us.anthropic.claude-sonnet-5-5")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        set {
+            defaults.set(newValue.trimmingCharacters(in: .whitespacesAndNewlines), forKey: kDirectBedrockFrontierModel)
+        }
+    }
+
+    /// Minimum physical RAM (GB) required before launching an in-process 3.8 GB GGUF `llama.cpp` server.
+    /// iPhone 13 Pro Max (6 GB RAM) stays strictly below this threshold so iOS jetsam never terminates the app.
+    public static let minimumRamGBForLocalLlama: Double = 8.5
+
+    /// True when running on a compact memory device (e.g., iPhone 6 GB RAM) that must never allocate local GGUF weights.
+    public var isLowRamDeviceForLocalLlama: Bool {
+        let physicalGB = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824.0
+        return physicalGB < Self.minimumRamGBForLocalLlama
+    }
+
+    /// Unloads in-process `llama.cpp` on `< 8.5 GB` RAM devices (iPhone) or when Hybrid Cloud AI is active
+    /// to free ~3.8 GB RAM and 100% of the Metal GPU for 60 FPS Three.js and Kokoro-82M CoreML ANE speech.
+    public var shouldLaunchLocalLlamaInProcess: Bool {
+        if isLowRamDeviceForLocalLlama {
+            return false
+        }
+        if cloudAssistantEnabled && (cloudCatalogSyncEnabled || cloudAssistantTransport == "direct_bedrock") {
+            return false
+        }
+        return true
+    }
+
     public var usbTetherHTTPSURL: URL {
         return URL(string: "https://\(macTetherHost):\(macHTTPSPort)") ?? localBackendURL
     }
@@ -220,6 +339,7 @@ public final class FieldScanRuntimeConfig {
         let usedGB = max(0.0, physicalGB - availGB)
         let increasedLimit = availGB > 4.5 || physicalGB >= 11.0
 
+        let archLabel = physicalGB >= 9.0 ? "arm64-apple-m4-metal3" : "arm64-apple-ios-metal3"
         return FieldScanMemoryTelemetry(
             physicalMemoryBytes: physicalBytes,
             physicalMemoryGB: physicalGB,
@@ -227,7 +347,7 @@ public final class FieldScanRuntimeConfig {
             availableMemoryGB: availGB,
             usedMemoryEstimateGB: usedGB,
             increasedMemoryLimitActive: increasedLimit,
-            deviceArchitecture: "arm64-apple-m4-metal3"
+            deviceArchitecture: archLabel
         )
     }
 

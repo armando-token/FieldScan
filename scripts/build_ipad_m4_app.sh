@@ -68,6 +68,7 @@ SWIFT_FILES=(
     "${APP_SOURCE_DIR}/FieldScanCopilotRegistry.swift"
     "${APP_SOURCE_DIR}/FieldScanVisionDetector.swift"
     "${APP_SOURCE_DIR}/FieldScanConversationEngine.swift"
+    "${APP_SOURCE_DIR}/FieldScanKokoroEngine.swift"
     "${APP_SOURCE_DIR}/LlamaServerBridge.swift"
     "${APP_SOURCE_DIR}/PythonRuntimeBridge.swift"
     "${APP_SOURCE_DIR}/NativeCameraBridge.swift"

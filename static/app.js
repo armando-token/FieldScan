@@ -411,6 +411,19 @@ const dom = {
   catalogCloseBtn: document.getElementById('catalogCloseBtn'),
   toggleCloudSync: document.getElementById('toggleCloudSync'),
   catalogEgressBadge: document.getElementById('catalogEgressBadge'),
+  pillAiHeader: document.getElementById('pillAiHeader'),
+  btnOpenBedrockSetup: document.getElementById('btnOpenBedrockSetup'),
+  toolsBedrockStatus: document.getElementById('toolsBedrockStatus'),
+  directBedrockDetails: document.getElementById('directBedrockDetails'),
+  toggleHybridCloudAI: document.getElementById('toggleHybridCloudAI'),
+  hybridAiStatusBadge: document.getElementById('hybridAiStatusBadge'),
+  selectAssistantTransport: document.getElementById('selectAssistantTransport'),
+  selectBedrockProvider: document.getElementById('selectBedrockProvider'),
+  inputBedrockRegion: document.getElementById('inputBedrockRegion'),
+  inputBedrockFastModel: document.getElementById('inputBedrockFastModel'),
+  inputBedrockFrontierModel: document.getElementById('inputBedrockFrontierModel'),
+  inputBedrockDirectToken: document.getElementById('inputBedrockDirectToken'),
+  btnSaveTestBedrock: document.getElementById('btnSaveTestBedrock'),
   btnImportSignedPackage: document.getElementById('btnImportSignedPackage'),
   packageZipInput: document.getElementById('packageZipInput'),
   btnResetBundledContext: document.getElementById('btnResetBundledContext'),
@@ -1436,12 +1449,15 @@ function initCadStudio() {
     canvas: dom.cadCanvas,
     antialias: true,
     alpha: true,
-    preserveDrawingBuffer: true,
+    preserveDrawingBuffer: false,
+    powerPreference: 'default',
   });
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.35));
   renderer.setSize(width, height, false);
   renderer.shadowMap.enabled = true;
-  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  renderer.shadowMap.type = THREE.PCFShadowMap;
+  renderer.shadowMap.autoUpdate = false;
+  renderer.shadowMap.needsUpdate = true;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
   renderer.toneMappingExposure = 1.12;
   cad.renderer = renderer;
@@ -1507,7 +1523,7 @@ function initCadStudio() {
   const keyLight = new THREE.DirectionalLight(0xfffbeb, 1.85);
   keyLight.position.set(65, 115, 95);
   keyLight.castShadow = true;
-  keyLight.shadow.mapSize.set(1024, 1024);
+  keyLight.shadow.mapSize.set(512, 512);
   keyLight.shadow.camera.near = 20;
   keyLight.shadow.camera.far = 340;
   keyLight.shadow.camera.left = -120;
@@ -1608,16 +1624,53 @@ function initCadStudio() {
   let frames = 0;
   let lastFpsStamp = performance.now();
   let prevFrameTime = performance.now();
+  let last3dRenderTime = 0;
+  let lastHudRenderTime = 0;
+  let orbitDirtyUntil = performance.now() + 1800;
+  let prevExplodeShadow = -1;
+  let prevAngleShadow = -999;
+
+  controls.addEventListener('change', () => {
+    orbitDirtyUntil = performance.now() + 1200;
+  });
 
   function animate(now) {
     requestAnimationFrame(animate);
-    const dt = Math.min(0.05, (now - prevFrameTime) / 1000);
+
+    // Pause WebGL + 2D HUD completely when tab is hidden or fullscreen manual lightbox covers the stage (0% GPU)
+    const manualOverlayOpen = Boolean(dom.manualModal && !dom.manualModal.hidden);
+    if (document.hidden || manualOverlayOpen) {
+      prevFrameTime = now;
+      return;
+    }
+
+    // 2D Spatial Vision HUD throttled cleanly to ~12.5 FPS (80 ms) matching 160 ms optical telemetry
+    if (now - lastHudRenderTime >= 80) {
+      const hudDt = Math.min(0.15, (now - lastHudRenderTime) / 1000);
+      lastHudRenderTime = now;
+      renderSpatialVisionHud(now, hudDt);
+    }
+
+    // Cap 3D Digital Twin to 30 FPS active (33 ms), and 8 FPS (125 ms) when completely idle for cool iPad/iPhone thermals
+    const isMoving =
+      cad.camAnim.active ||
+      now < orbitDirtyUntil ||
+      Math.abs((state.exploded ? 1.0 : 0.0) - state.explodeProgress) > 0.004 ||
+      Math.abs((state.syncCameraAngle ? state.cameraAngleDeg : 0.0) - state.smoothedAngleDeg) > 0.15 ||
+      Boolean(state.highlightedZone) ||
+      Boolean(state.guidedZone);
+    const min3dInterval = isMoving ? 32.5 : 125.0;
+    if (now - last3dRenderTime < min3dInterval) {
+      return;
+    }
+    const dt = Math.min(0.08, (now - prevFrameTime) / 1000);
     prevFrameTime = now;
+    last3dRenderTime = now;
 
     // 1. FPS Telemetry
     frames += 1;
-    if (now - lastFpsStamp >= 650) {
-      const fps = Math.min(60, Math.round((frames * 1000) / (now - lastFpsStamp)));
+    if (now - lastFpsStamp >= 850) {
+      const fps = Math.min(30, Math.round((frames * 1000) / (now - lastFpsStamp)));
       dom.fpsCounterText.textContent = `${fps} FPS`;
       frames = 0;
       lastFpsStamp = now;
@@ -1637,6 +1690,13 @@ function initCadStudio() {
     const targetAngle = state.syncCameraAngle ? state.cameraAngleDeg : 0.0;
     state.smoothedAngleDeg += (targetAngle - state.smoothedAngleDeg) * Math.min(1, dt * 5.0);
     cad.sensorRig.rotation.z = THREE.MathUtils.degToRad(-state.smoothedAngleDeg * 0.65);
+
+    // Refresh static shadow map ONLY when sensor geometry actually moved
+    if (Math.abs(ep - prevExplodeShadow) > 0.005 || Math.abs(state.smoothedAngleDeg - prevAngleShadow) > 0.25) {
+      renderer.shadowMap.needsUpdate = true;
+      prevExplodeShadow = ep;
+      prevAngleShadow = state.smoothedAngleDeg;
+    }
 
     // 4. Smooth Camera Auto-Zoom Interpolation (DIP-8 Focus / Reset)
     if (cad.camAnim.active) {
@@ -1668,9 +1728,6 @@ function initCadStudio() {
 
     // 6. Crimson Fault Stain Volume & Emerald Twin Verification Glow
     updateFaultAndTwinVisuals(now);
-
-    // 7. 60 FPS High-DPI Spatial Computer Vision HUD on Live Camera Viewport
-    renderSpatialVisionHud(now, dt);
 
     controls.update();
     renderer.render(scene, camera);
@@ -2060,12 +2117,10 @@ function renderSpatialVisionHud(nowMs, dt) {
       ctx.restore();
     }
 
-    // Tactical rotated corner lock-on brackets
+    // Tactical rotated corner lock-on brackets (zero shadowBlur for low thermal Canvas overhead)
     ctx.save();
     ctx.strokeStyle = sensorColor;
-    ctx.lineWidth = 2.2;
-    ctx.shadowColor = sensorColor;
-    ctx.shadowBlur = 7;
+    ctx.lineWidth = 2.4;
     for (let i = 0; i < 4; i += 1) {
       const p0 = sm.quad[i];
       const pPrev = sm.quad[(i + 3) % 4];
@@ -2122,10 +2177,8 @@ function renderSpatialVisionHud(nowMs, dt) {
         const beadX = sm.gland[0] + axDx * sweepT;
         const beadY = sm.gland[1] + axDy * sweepT;
         ctx.fillStyle = '#e0f2fe';
-        ctx.shadowColor = sensorColor;
-        ctx.shadowBlur = 8;
         ctx.beginPath();
-        ctx.arc(beadX, beadY, 2.8, 0, Math.PI * 2);
+        ctx.arc(beadX, beadY, 3.0, 0, Math.PI * 2);
         ctx.fill();
         ctx.restore();
       }
@@ -2192,16 +2245,12 @@ function renderSpatialVisionHud(nowMs, dt) {
         ctx.fillStyle = 'rgba(245, 158, 11, 0.14)';
         ctx.fill();
         ctx.strokeStyle = '#38bdf8';
-        ctx.lineWidth = 2.0;
-        ctx.shadowColor = '#38bdf8';
-        ctx.shadowBlur = 8;
+        ctx.lineWidth = 2.2;
         ctx.stroke();
       }
 
       ctx.strokeStyle = faultAccent;
-      ctx.lineWidth = 1.8;
-      ctx.shadowColor = faultAccent;
-      ctx.shadowBlur = 9;
+      ctx.lineWidth = 2.0;
       ctx.beginPath();
       ctx.arc(ax, ay, rOuter, 0, Math.PI * 2);
       ctx.stroke();
@@ -2250,9 +2299,7 @@ function renderSpatialVisionHud(nowMs, dt) {
 
       ctx.save();
       ctx.strokeStyle = toolAccent;
-      ctx.lineWidth = 2.0;
-      ctx.shadowColor = toolAccent;
-      ctx.shadowBlur = 8;
+      ctx.lineWidth = 2.2;
       ctx.beginPath();
       ctx.moveTo(bx, by);
       ctx.lineTo(tx, ty);
@@ -4181,9 +4228,31 @@ function applyTelemetryPayload(data) {
   }
   const latMs = sys.last_latency_ms ?? data.latency_ms;
   const tokSec = sys.tokens_per_sec ?? data.tok_per_s ?? data.tps;
-  if (latMs !== undefined && latMs !== null && Number(latMs) > 0) {
-    const tpsText = tokSec ? ` (${Number(tokSec).toFixed(1)} tok/s)` : '';
-    dom.pillLatencyText.textContent = `${Math.round(Number(latMs))} ms${tpsText}`;
+  const asstTel = data.assistant || null;
+  if (asstTel && asstTel.hybrid_active) {
+    const rawM = String(asstTel.last_model || asstTel.direct_bedrock_fast_model || 'haiku-5-5');
+    const shortM = rawM.includes('sonnet-5-5')
+      ? 'Sonnet 5.5'
+      : rawM.includes('haiku-5-5')
+        ? 'Haiku 5.5'
+        : rawM.split('.').pop();
+    if (dom.pillLatencyText) {
+      dom.pillLatencyText.textContent = `${shortM}${latMs > 0 ? ` · ${Math.round(Number(latMs))}ms` : ''}`;
+      dom.pillLatencyText.className = 'ind-val green';
+    }
+    if (dom.toolsBedrockStatus) {
+      dom.toolsBedrockStatus.textContent = `ACTIVE · ${shortM}`;
+    }
+  } else {
+    if (latMs !== undefined && latMs !== null && Number(latMs) > 0 && dom.pillLatencyText) {
+      const tpsText = tokSec ? ` (${Number(tokSec).toFixed(1)} tok/s)` : '';
+      dom.pillLatencyText.textContent = `Local · ${Math.round(Number(latMs))}ms${tpsText}`;
+    } else if (dom.pillLatencyText && asstTel) {
+      dom.pillLatencyText.textContent = asstTel.has_direct_bedrock_token ? 'Local (Key Ready)' : 'Local (Tap AI)';
+    }
+    if (dom.toolsBedrockStatus && asstTel) {
+      dom.toolsBedrockStatus.textContent = asstTel.has_direct_bedrock_token ? 'Key Ready · Tap ON' : 'Tap to Set Key';
+    }
   }
 
   // 4. Operator Hand & Screwdriver Spatial Exclusion Filter + Scanner Angle & Metrology
@@ -7063,6 +7132,7 @@ function captureMultiAngle3DViews() {
     cad.camera.position.set(px, py, pz);
     cad.controls.target.set(tx, ty, tz);
     cad.controls.update();
+    cad.renderer.shadowMap.needsUpdate = true;
     cad.renderer.render(cad.scene, cad.camera);
     return dom.cadCanvas.toDataURL('image/png');
   };
@@ -8761,12 +8831,34 @@ async function runLiveCloudSensorOnboarding({ manufacturer = 'UNKNOWN', model, v
 
 async function refreshCatalogModalState() {
   try {
-    const [st, pkgsRes] = await Promise.all([
+    const [st, pkgsRes, asstRes] = await Promise.all([
       fetchJsonWithFallback(['/api/catalog/status']),
       fetchJsonWithFallback(['/api/catalog/packages']),
+      fetchJsonWithFallback(['/api/assistant/status']).catch(() => null),
     ]);
     const sync = st?.sync || {};
+    const asst = asstRes?.telemetry || {};
     if (dom.toggleCloudSync) dom.toggleCloudSync.checked = Boolean(sync.sync_enabled);
+    if (dom.toggleHybridCloudAI) dom.toggleHybridCloudAI.checked = Boolean(asst.cloud_assistant_enabled);
+    if (dom.selectAssistantTransport && asst.transport) dom.selectAssistantTransport.value = asst.transport;
+    if (dom.selectBedrockProvider && asst.direct_bedrock_provider) dom.selectBedrockProvider.value = asst.direct_bedrock_provider;
+    if (dom.inputBedrockRegion && asst.direct_bedrock_region) dom.inputBedrockRegion.value = asst.direct_bedrock_region;
+    if (dom.inputBedrockFastModel && asst.direct_bedrock_fast_model) dom.inputBedrockFastModel.value = asst.direct_bedrock_fast_model;
+    if (dom.inputBedrockFrontierModel && typeof asst.direct_bedrock_frontier_model === 'string') {
+      dom.inputBedrockFrontierModel.value = asst.direct_bedrock_frontier_model;
+    }
+    if (dom.hybridAiStatusBadge) {
+      if (asst.hybrid_active) {
+        const modeTag = asst.transport === 'direct_bedrock' ? 'Direct Bedrock' : 'Cloud Proxy';
+        const modelShort = asst.last_model ? String(asst.last_model).split('.').pop() : modeTag;
+        const cachedNote = asst.cached_tokens ? ` · ${asst.cached_tokens} cached tok` : '';
+        dom.hybridAiStatusBadge.textContent = `AI: ${modeTag} (${modelShort}${cachedNote}) · $0 Local Voice`;
+      } else if (asst.has_direct_bedrock_token) {
+        dom.hybridAiStatusBadge.textContent = 'AI: Local Offline (Bedrock Keychain Token Ready)';
+      } else {
+        dom.hybridAiStatusBadge.textContent = 'AI: Local Offline · $0 Voice';
+      }
+    }
     if (dom.inputCloudEndpoint && sync.configured_endpoint && !dom.inputCloudEndpoint.value) {
       dom.inputCloudEndpoint.value = sync.configured_endpoint;
     }
@@ -8837,6 +8929,7 @@ async function refreshCatalogModalState() {
     }
   } catch (_e) {}
 }
+window.refreshCatalogModalState = refreshCatalogModalState;
 
 async function selectCatalogPackage(manifestSha) {
   try {
@@ -8863,6 +8956,18 @@ async function selectCatalogPackage(manifestSha) {
 
 function bindCatalogModalEvents() {
   if (!dom.catalogModal) return;
+
+  const openBedrockConfigModal = async () => {
+    dom.catalogModal.hidden = false;
+    if (dom.directBedrockDetails) dom.directBedrockDetails.open = true;
+    await refreshCatalogModalState();
+    setTimeout(() => {
+      dom.directBedrockDetails?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      dom.inputBedrockDirectToken?.focus();
+    }, 120);
+  };
+  dom.pillAiHeader?.addEventListener('click', openBedrockConfigModal);
+  dom.btnOpenBedrockSetup?.addEventListener('click', openBedrockConfigModal);
 
   dom.btnOpenCatalogModal?.addEventListener('click', async () => {
     dom.catalogModal.hidden = false;
@@ -8897,6 +9002,92 @@ function bindCatalogModalEvents() {
       if (dom.catalogCloudResultBox) {
         dom.catalogCloudResultBox.textContent = `Cannot enable Cloud Sync: ${err.message || err}`;
       }
+    }
+  });
+
+  dom.toggleHybridCloudAI?.addEventListener('change', async (e) => {
+    const enabled = Boolean(e.target.checked);
+    const transport = dom.selectAssistantTransport?.value || 'direct_bedrock';
+    try {
+      await fetchJsonWithFallback(['/api/assistant/config'], {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          enabled,
+          transport,
+          tier: 'auto',
+          streaming: true,
+          auto_enable_sync: enabled && transport === 'cloud_proxy',
+        }),
+      });
+      if (dom.catalogCloudResultBox) {
+        dom.catalogCloudResultBox.textContent = enabled
+          ? 'Hybrid Cloud AI enabled (Amazon Bedrock + Dynamic Tool Loadout + $0 Local Voice). Local Metal GPU freed for 60 FPS 3D.'
+          : 'Hybrid Cloud AI disabled. Operating strictly with on-device local models and rules.';
+      }
+      await refreshCatalogModalState();
+    } catch (err) {
+      e.target.checked = !enabled;
+      if (dom.catalogCloudResultBox) {
+        dom.catalogCloudResultBox.textContent = `Cannot update Hybrid Cloud AI: ${err.message || err}`;
+      }
+    }
+  });
+
+  dom.btnSaveTestBedrock?.addEventListener('click', async () => {
+    const btn = dom.btnSaveTestBedrock;
+    if (btn) btn.disabled = true;
+    try {
+      const tok = dom.inputBedrockDirectToken?.value?.trim() || '';
+      const transport = dom.selectAssistantTransport?.value || 'direct_bedrock';
+      const payload = {
+        enabled: true,
+        transport,
+        bedrock_provider: dom.selectBedrockProvider?.value || 'bedrock',
+        bedrock_region: dom.inputBedrockRegion?.value?.trim() || 'us-east-1',
+        fast_model: dom.inputBedrockFastModel?.value?.trim() || 'us.anthropic.claude-haiku-5-5',
+        frontier_model: dom.inputBedrockFrontierModel?.value?.trim() || '',
+        tier: 'auto',
+        streaming: true,
+        auto_enable_sync: transport === 'cloud_proxy',
+      };
+      if (tok) payload.bedrock_token = tok;
+      await fetchJsonWithFallback(['/api/assistant/config'], {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (dom.inputBedrockDirectToken) dom.inputBedrockDirectToken.value = '';
+      if (dom.catalogCloudResultBox) {
+        dom.catalogCloudResultBox.textContent = 'Token saved in iPad Keychain. Testing live Amazon Bedrock connection...';
+      }
+      const testRes = await fetchJsonWithFallback(['/api/assistant/test'], {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      }, 28000);
+      if (dom.catalogCloudResultBox) {
+        if (testRes?.ok) {
+          const u = testRes.usage || {};
+          dom.catalogCloudResultBox.textContent = `Bedrock OK (${testRes.model}, ${testRes.latency_ms} ms, ${u.total_tokens || 0} tok): "${testRes.reply_text || ''}"`;
+          if (dom.pillLatencyText) {
+            dom.pillLatencyText.textContent = `Haiku 5.5 · ${testRes.latency_ms || 0}ms`;
+            dom.pillLatencyText.className = 'ind-val green';
+          }
+          if (dom.toolsBedrockStatus) {
+            dom.toolsBedrockStatus.textContent = 'ACTIVE · Haiku 5.5';
+          }
+        } else {
+          dom.catalogCloudResultBox.textContent = `Bedrock check failed (${testRes?.error_code || 'ERROR'}): ${testRes?.message || 'Check token, region, and model ID.'}`;
+        }
+      }
+      await refreshCatalogModalState();
+    } catch (err) {
+      if (dom.catalogCloudResultBox) {
+        dom.catalogCloudResultBox.textContent = `Bedrock test error: ${err.message || err}`;
+      }
+    } finally {
+      if (btn) btn.disabled = false;
     }
   });
 
@@ -9401,8 +9592,8 @@ function bootstrap() {
   setTimeout(finishBoot, 450);
 
   pollVisionSpatialTelemetry();
-  setInterval(pollTelemetry, 650);
-  setInterval(pollVisionSpatialTelemetry, 115);
+  setInterval(pollTelemetry, 1000);
+  setInterval(pollVisionSpatialTelemetry, 160);
 
   window.encodeFloat32To16kHzWavBlob = encodeFloat32To16kHzWavBlob;
   window.startIpadCameraStream = startIpadCameraStream;

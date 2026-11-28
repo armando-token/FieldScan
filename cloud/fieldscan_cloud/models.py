@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -206,11 +206,19 @@ class AssistantChatMessage(BaseModel):
 class AssistantChatRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    system_prompt: str | None = Field(default=None, max_length=4000)
+    system_prompt: str | None = Field(default=None, max_length=16000)
+    cached_context: str | None = Field(default=None, max_length=24000)
     messages: list[AssistantChatMessage] = Field(default_factory=list, max_length=20)
     user_text: str = Field(..., min_length=1, max_length=4000)
     image_b64: str | None = Field(default=None, max_length=2_000_000)
     image_media_type: Literal["image/jpeg", "image/png", "image/webp"] = Field(default="image/jpeg")
+    image_role: Literal["context", "roi"] = Field(default="context")
+    roi_image_b64: str | None = Field(default=None, max_length=2_000_000)
+    roi_image_media_type: Literal["image/jpeg", "image/png", "image/webp"] = Field(default="image/jpeg")
+    tools: list[dict[str, Any]] | None = Field(default=None, max_length=20)
+    tier: Literal["auto", "fast", "frontier"] = Field(default="auto")
+    session_key: str | None = Field(default=None, max_length=128)
+    enable_prompt_caching: bool = Field(default=True)
     max_tokens: int | None = Field(default=None, ge=16, le=2048)
     temperature: float = Field(default=0.2, ge=0.0, le=1.0)
 
@@ -219,7 +227,13 @@ class AssistantChatResponse(BaseModel):
     reply_text: str
     model: str
     provider: str
+    tier_used: str = "fast"
+    tool_calls: list[dict[str, Any]] = Field(default_factory=list)
     usage: dict[str, int] | None = None
+    cached_tokens: int = 0
+    cache_creation_tokens: int = 0
+    visual_summary_stub: str | None = None
+    budget_remaining_tokens: int | None = None
     latency_ms: int
 
 
@@ -227,5 +241,10 @@ class AssistantStatusResponse(BaseModel):
     enabled: bool
     provider: str | None = None
     model: str | None = None
+    frontier_model: str | None = None
     vision_supported: bool = True
+    streaming_supported: bool = True
+    native_tools_supported: bool = True
+    prompt_caching_enabled: bool = True
     max_image_bytes: int
+    session_token_budget: int = 120_000

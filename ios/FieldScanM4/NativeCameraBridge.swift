@@ -23,8 +23,8 @@ public final class NativeCameraBridge: NSObject, AVCaptureVideoDataOutputSampleB
 
     public private(set) var isRunning: Bool = false
     public private(set) var activeDeviceName: String = "None"
-    public var jpegQuality: CGFloat = 0.88
-    public var targetFPS: Int32 = 25
+    public var jpegQuality: CGFloat = 0.74
+    public var targetFPS: Int32 = 15
     public var pushToBackendEnabled: Bool = false
     public var onFrameCapturedBase64: ((String, Int, Int) -> Void)?
 
@@ -189,7 +189,18 @@ public final class NativeCameraBridge: NSObject, AVCaptureVideoDataOutputSampleB
         from connection: AVCaptureConnection
     ) {
         let now = CACurrentMediaTime()
-        let minInterval = 1.0 / Double(max(1, targetFPS))
+        // Thermal-aware FPS throttling: scale down gracefully if iOS/iPadOS reports chassis warming
+        let thermalState = ProcessInfo.processInfo.thermalState
+        let effectiveFPS: Int32
+        switch thermalState {
+        case .serious, .critical:
+            effectiveFPS = min(targetFPS, 6)
+        case .fair:
+            effectiveFPS = min(targetFPS, 10)
+        default:
+            effectiveFPS = max(1, targetFPS)
+        }
+        let minInterval = 1.0 / Double(max(1, effectiveFPS))
         guard now - lastFrameTimestamp >= (minInterval * 0.9) else { return }
         lastFrameTimestamp = now
 

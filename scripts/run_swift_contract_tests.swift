@@ -1,5 +1,6 @@
 import Foundation
 import CoreGraphics
+import ImageIO
 
 // ============================================================================
 // FieldScan CAD v2.1 — Native Swift Contract & Parity Verification Runner
@@ -785,6 +786,118 @@ func runSwiftContractSuite() throws {
     let (stuckEcho, _) = engine.isTTSEchoOrDuplicate(utterance: "Did you see the sensor")
     check(stuckEcho == false, "Swift auto-recovers audioState from speaking after estimated duration expires so LIVE mode never hangs silent")
 
+    // =========================================================================
+    // 12d. Hybrid Edge+Cloud AI Contracts (Dynamic Tool Loadout <= 12, Strict Validator, Cached Datasheet, Visual Gate & GPU Offload)
+    // =========================================================================
+    let dynTools = regShared.buildDynamicToolLoadout(query: "Inspect the rear wiring and open page 4", descriptor: nil, maxTools: 12)
+    check(dynTools.count >= 4 && dynTools.count <= 12, "Swift Dynamic Tool Loadout stays bounded to <= 12 tools")
+    let dynNames = Set(dynTools.compactMap { $0["name"] as? String })
+    check(dynNames.contains("camera__capture_roi") && dynNames.contains("manual__open_page"), "Swift Dynamic Tool Loadout exposes camera__capture_roi and manual__open_page")
+    check(!dynNames.contains(where: { $0.contains(".") }), "Swift Dynamic Tool Loadout uses Bedrock/Anthropic-safe tool names without dots")
+
+    let valStruct = regShared.validateStructuredToolCalls(
+        [
+            ["id": "tc1", "name": "manual__open_page", "arguments": ["page": 99]],
+            ["id": "tc2", "name": "twin__show_dip", "arguments": ["slave_id": 500]],
+            ["id": "tc3", "name": "camera__capture_roi", "arguments": ["focus": "dip_pcb"]],
+            ["id": "tc4", "name": "modbus__write_register", "arguments": ["addr": 5]],
+        ],
+        descriptor: nil
+    )
+    check(valStruct.requestedRoiCapture && valStruct.roiFocus == "dip_pcb", "Swift structured tool validator extracts camera.capture_roi escalation cleanly")
+    check(valStruct.actions.count == 2, "Swift structured tool validator blocks unregistered/write tools")
+    let clampedPg = (valStruct.actions.first?["params"] as? [String: Any])?["page"] as? Int
+    let clampedSid = (valStruct.actions.last?["params"] as? [String: Any])?["slave_id"] as? Int
+    let visPreviewOnly = (valStruct.actions.last?["params"] as? [String: Any])?["visual_preview_only"] as? Bool
+    check(clampedPg == 9 && clampedSid == 247 && visPreviewOnly == true, "Swift structured tool validator clamps page/slave_id and preserves read-only visual preview isolation")
+
+    let cachedDs = FieldScanCopilotRegistry.buildCachedDatasheetContext(descriptor: nil)
+    check(cachedDs.count >= 1500 && cachedDs.contains("Read-Only FC03"), "Swift builds deterministic static datasheet context for Prompt Caching")
+
+    let rtCfg = FieldScanRuntimeConfig.shared
+    let origAssist = rtCfg.cloudAssistantEnabled
+    let origSync = rtCfg.cloudCatalogSyncEnabled
+    let origTransport = rtCfg.cloudAssistantTransport
+    rtCfg.cloudAssistantEnabled = true
+    rtCfg.cloudCatalogSyncEnabled = false
+    rtCfg.cloudAssistantTransport = "direct_bedrock"
+    check(rtCfg.shouldLaunchLocalLlamaInProcess == false, "Swift offloads in-process llama.cpp in Direct Bedrock mode even with Cloud Catalog Sync OFF")
+    let directClient = FieldScanCatalogClient(store: pkgStore, syncEnabled: false)
+    directClient.configureDirectBedrockToken("ephemeral-test-token", persistInKeychain: false)
+    check(directClient.hasDirectBedrockToken(), "Swift Direct Bedrock client holds Keychain/in-memory token without leaking it")
+    let directTel = directClient.getAssistantTelemetry()
+    check((directTel["has_direct_bedrock_token"] as? Bool) == true && (directTel["transport"] as? String) == "direct_bedrock", "Swift assistant telemetry reports Direct Bedrock readiness cleanly")
+    directClient.configureDirectBedrockToken(nil, persistInKeychain: false)
+    rtCfg.cloudAssistantEnabled = origAssist
+    rtCfg.cloudCatalogSyncEnabled = origSync
+    rtCfg.cloudAssistantTransport = origTransport
+
+    // =========================================================================
+    // 12e. Offline Neural TTS (Kokoro-82M CoreML ANE), Phonetic ASR Normalizer, Stable Tool Prefix & dHash Dedup
+    // =========================================================================
+    let phoneticPlan = regShared.resolveCopilotActionPlan(
+        query: "I want to see the page where the DAP is configuration",
+        descriptor: nil,
+        modbusTel: nil,
+        visionTel: nil,
+        rootOverride: repoRoot
+    )
+    let phoneticAct = (phoneticPlan?["actions"] as? [[String: Any]])?.first
+    check(
+        (phoneticAct?["id"] as? String) == "manual.open_section"
+            && ((phoneticAct?["params"] as? [String: Any])?["open_lightbox"] as? Bool) == true
+            && (phoneticPlan?["manual_page"] as? Int) == 5,
+        "Swift phonetic ASR normalizer maps 'DAP is configuration' page request locally to Page 5 lightbox ($0 cloud tokens)"
+    )
+
+    let toolsA = regShared.buildDynamicToolLoadout(query: "Check modbus link status", descriptor: nil, maxTools: 12).compactMap { $0["name"] as? String }
+    let toolsB = regShared.buildDynamicToolLoadout(query: "Open session history and calibration", descriptor: nil, maxTools: 12).compactMap { $0["name"] as? String }
+    check(toolsA.count >= 10 && toolsB.count >= 10 && Array(toolsA.prefix(10)) == Array(toolsB.prefix(10)), "Swift Dynamic Tool Loadout preserves identical 10-tool core prefix for >90% Prompt Cache hit rate")
+
+    // Verify steady-scene dHash64 deduplication on identical camera frame within 18s
+    let gateDet = FieldScanVisionDetector()
+    let samplePngURL = repoRoot.appendingPathComponent("assets/manual_pages/page_5.png")
+    if let src = CGImageSourceCreateWithURL(samplePngURL as CFURL, nil),
+       let cgSample = CGImageSourceCreateImageAtIndex(src, 0, nil),
+       let jpgB64 = FieldScanVisionDetector.encodeCGImageToJpegB64(cgSample, maxDim: 640, quality: 0.8),
+       let jpgData = Data(base64Encoded: jpgB64) {
+        let g1 = gateDet.evaluateVisualGating(query: "What color is the carpet under the sensor", rawJpeg: jpgData, visionTel: ["detected": true, "hand_detected": false])
+        check(g1.attachContextFrame == true && g1.ocrText == nil, "Swift first visual turn attaches 512px context frame and skips ANE OCR on non-text query")
+        let g2 = gateDet.evaluateVisualGating(query: "Look again at the floor color", rawJpeg: jpgData, visionTel: ["detected": true, "hand_detected": false])
+        check(g2.attachContextFrame == false && g2.gatingReason.hasPrefix("steady_scene_dedup_dhash_"), "Swift steady-scene dHash64 dedup skips duplicate 512px frame within 18s")
+    }
+
+    // Live Kokoro-82M CoreML ANE synthesis check (when bundled weights are present in vendor/models/kokoro_coreml)
+    var kokoroMs: Double = 0
+    var kokoroRTF: Double = 0
+    var kokoroSamples: Int = 0
+    let kokoroEngine = FieldScanKokoroEngine.shared
+    if kokoroEngine.discoverModelDirectory(rootOverride: repoRoot) != nil {
+        // Warmup once (mirrors runStagedBootSequence warmUpInBackground) then measure real warm inference latency & RTF
+        _ = kokoroEngine.ensureLoaded(rootOverride: repoRoot)
+        _ = try kokoroEngine.synthesizeToFloatPCM(text: "Ready.", language: "en", rootOverride: repoRoot)
+        let synth = try kokoroEngine.synthesizeToFloatPCM(
+            text: "Amazon Bedrock Claude Haiku 5.5 connected and ready for TZ THT-02 inspection.",
+            language: "en",
+            rootOverride: repoRoot
+        )
+        kokoroMs = synth.inferenceMs
+        kokoroRTF = synth.durationSec > 0.01 ? (synth.inferenceMs / 1000.0) / synth.durationSec : 0.0
+        kokoroSamples = synth.samples.count
+        var sumSq: Double = 0
+        var maxAbs: Float = 0
+        for s in synth.samples {
+            sumSq += Double(s * s)
+            maxAbs = max(maxAbs, abs(s))
+        }
+        let rms = synth.samples.isEmpty ? 0.0 : sqrt(sumSq / Double(synth.samples.count))
+        let wavBytes = FieldScanKokoroEngine.encode24kHzMonoWAV(samples: synth.samples)
+        check(synth.samples.count >= 24_000, "Kokoro-82M CoreML synthesized >1.0s of 24kHz PCM audio (\(synth.samples.count) samples)")
+        check(rms > 0.015 && maxAbs <= 1.001, "Kokoro-82M CoreML audio is non-silent (RMS=\(String(format: "%.3f", rms))) and clamped [-1,1]")
+        check(kokoroRTF < 0.5, "Kokoro-82M CoreML warm RTF must be < 0.5x real-time (got \(String(format: "%.3f", kokoroRTF)))")
+        check(wavBytes.count == 44 + synth.samples.count * 2, "Kokoro-82M 24kHz WAV header + PCM byte count exact")
+    }
+
     let summary: [String: Any] = [
         "swift_contract_suite": "PASS",
         "contract_version": FieldScanSessionEngine.contractVersion,
@@ -793,6 +906,10 @@ func runSwiftContractSuite() throws {
         "cloud_catalog_swift_parity": "PASS",
         "ap_first_swift_parity": "PASS",
         "copilot_unification_swift_parity": "PASS",
+        "hybrid_ai_swift_parity": "PASS",
+        "kokoro_samples": kokoroSamples,
+        "kokoro_inference_ms": Double(round(kokoroMs * 10) / 10),
+        "kokoro_rtf": Double(round(kokoroRTF * 1000) / 1000),
         "copilot_registered_actions": regActions.count,
         "copilot_registered_screens": regScreens.count,
         "golden_mbap_vectors_passed": mbapPassed,

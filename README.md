@@ -6,9 +6,10 @@
   Point an iPad at an industrial sensor in an air-gapped plant. FieldScan locks onto the physical hardware in <code>&lt; 2 ms</code>, manipulates a 1:1 interactive 3D Digital Twin and verified OEM datasheet by voice, reads live Modbus-RTU/TCP telemetry safely (read-only <code>FC03</code>), and — when opted in — synthesizes new sensor twins and manuals on demand from FieldScan Cloud.
 </p>
 
+https://github.com/user-attachments/assets/0ae0baf1-d238-4595-bc46-c7440a2a4f32
+
 <p align="center">
-  <img src="docs/images/fieldscan_hero.jpg" alt="FieldScan UX v4 HMI showing optical DIP-8 sensor detection on the left, exploded 60 FPS Three.js 3D Digital Twin on the right, live Modbus SCADA readouts across the top, and Hands-Free LIVE / Push-to-Talk voice controls below" width="100%" />
-  <br/><sub>FieldScan UX v4 HMI: real-time optical SW1 DIP-8 lock with spatial HUD (left), synchronized 60 FPS Three.js exploded 3D Digital Twin (right), read-only Modbus SCADA indicators &amp; Airplane Mode socket guard (top), and hands-free voice copilot controls (bottom).</sub>
+  <sub>FieldScan Product Walkthrough: real-time optical SW1 DIP-8 lock with spatial HUD, synchronized 60 FPS Three.js exploded 3D Digital Twin, read-only Modbus SCADA indicators &amp; Airplane Mode socket guard, and hands-free voice copilot controls.</sub>
 </p>
 
 <p align="center">
